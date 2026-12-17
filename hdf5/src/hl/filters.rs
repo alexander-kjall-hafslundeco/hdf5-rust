@@ -675,7 +675,14 @@ impl Filter {
         }
         let ndims_no_singleton = dims_no_singleton.len();
 
-        assert!(dims_no_singleton.len() <= zfp::MAX_NDIMS);
+        if !(1..=zfp::MAX_NDIMS).contains(&ndims_no_singleton) {
+            h5err!(
+                "ZFP filter supports 1 to 4 chunk dimensions larger than one",
+                H5E_PLIST,
+                H5E_CALLBACK
+            );
+            return -1;
+        }
 
         // Get the type of the input data
         let dtype_id = match n_bytes {
@@ -706,8 +713,12 @@ impl Filter {
         };
 
         // update values and encode into the header
-        let (hdr_cd_values, _) =
-            zfp::compute_hdr_cd_values(dtype_id, ndims_no_singleton, &dims_no_singleton, mode);
+        let Some((hdr_cd_values, _)) =
+            zfp::compute_hdr_cd_values(dtype_id, ndims_no_singleton, &dims_no_singleton, mode)
+        else {
+            h5err!("ZFP filter does not support these chunk dimensions", H5E_PLIST, H5E_CALLBACK);
+            return -1;
+        };
         let hdf_cd_values_pass = hdr_cd_values.iter().map(|x| *x).collect::<Vec<c_uint>>();
         Self::apply_user(plist_id, zfp::ZFP_FILTER_ID, &hdf_cd_values_pass)
     }
@@ -1086,8 +1097,7 @@ mod tests {
                 .with_data(&data)
                 .chunk((2, 5, 5, 1, 1))
                 .zfp_accuracy(0.125, vec![2, 5, 5, 1, 1], 4)
-                .create("zfp_precision_1d")
-                .unwrap_err();
+                .create("zfp_precision_1d");
 
             assert_err!(bad_result, "ZFP filter supports up to 4D data only");
         });
@@ -1218,5 +1228,48 @@ mod tests {
         });
 
         Ok(())
+    }
+
+    #[test]
+    #[cfg(feature = "zfp")]
+    fn test_zfp_bad_chunk_dims() {
+        // zfp works on 1 to 4 dimensions, not counting those of size one
+        let too_many = "ZFP filter supports 1 to 4 chunk dimensions larger than one";
+        let unsupported = "ZFP filter does not support these chunk dimensions";
+        let cases = [
+            (vec![2, 2, 2, 2, 2], too_many),
+            (vec![1, 1], too_many),
+            (vec![], too_many),
+            (vec![4, 0], unsupported),
+            (vec![1 << 25, 2], unsupported),
+        ];
+        for (chunk_dims, msg) in cases {
+            for filter in [
+                Filter::zfp_rate(8.0, chunk_dims.clone(), 4),
+                Filter::zfp_precision(16, chunk_dims.clone(), 8),
+                Filter::zfp_accuracy(1e-3, chunk_dims.clone(), 4),
+                Filter::zfp_reversible(chunk_dims.clone(), 8),
+            ] {
+                let plist = DatasetCreate::try_new().unwrap();
+                assert_err!(filter.apply_to_plist(plist.id()), msg);
+            }
+        }
+
+        with_tmp_file(|file| {
+            let five = file
+                .new_dataset::<f32>()
+                .shape((2, 2, 2, 2, 2))
+                .chunk((2, 2, 2, 2, 2))
+                .zfp_rate(8.0, vec![2, 2, 2, 2, 2], 4)
+                .create("five");
+            assert_err!(five, too_many);
+            let ones = file
+                .new_dataset::<f32>()
+                .shape((1, 1))
+                .chunk((1, 1))
+                .zfp_reversible(vec![1, 1], 4)
+                .create("ones");
+            assert_err!(ones, too_many);
+        });
     }
 }

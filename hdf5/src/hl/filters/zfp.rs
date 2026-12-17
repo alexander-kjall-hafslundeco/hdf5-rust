@@ -170,41 +170,32 @@ const H5Z_ZFP_CD_NELMTS_MAX: usize = 8; // whatever the header says; set correct
 /// - `Vec<u32>`: The header and configuration data values.
 /// - `usize`: The number of elements in the `cd_values` array.
 ///
-/// # Panics
-/// This function will panic if the number of dimensions exceeds the supported range (1 to 4).
+/// `None` if zfp has no header for these dimensions: there must be 1 to 4 of them, none may be
+/// zero, and none may be larger than zfp supports for that number of dimensions.
 pub unsafe fn compute_hdr_cd_values(
     zt: zfp_type,
     ndims_used: usize,
     dims_used: &[u64],
     mode: ZfpMode, // your enum wrapping rate/precision/accuracy/reversible
-) -> (Vec<u32>, usize) {
+) -> Option<(Vec<u32>, usize)> {
+    if ndims_used != dims_used.len() || !(1..=MAX_NDIMS).contains(&ndims_used) {
+        return None;
+    }
+    let mut dims = [0usize; MAX_NDIMS];
+    for (dim, &dim_used) in dims.iter_mut().zip(dims_used) {
+        *dim = usize::try_from(dim_used).ok().filter(|&dim| dim != 0)?;
+    }
+
     // 1. Build dummy_field like H5Z_zfp_set_local
     let dummy_field: *mut zfp_field = match ndims_used {
-        1 => zfp_field_1d(ptr::null_mut(), zt, dims_used[0].try_into().unwrap()),
-        2 => zfp_field_2d(
-            ptr::null_mut(),
-            zt,
-            dims_used[1].try_into().unwrap(),
-            dims_used[0].try_into().unwrap(),
-        ),
-        3 => zfp_field_3d(
-            ptr::null_mut(),
-            zt,
-            dims_used[2].try_into().unwrap(),
-            dims_used[1].try_into().unwrap(),
-            dims_used[0].try_into().unwrap(),
-        ),
-        4 => zfp_field_4d(
-            ptr::null_mut(),
-            zt,
-            dims_used[3].try_into().unwrap(),
-            dims_used[2].try_into().unwrap(),
-            dims_used[1].try_into().unwrap(),
-            dims_used[0].try_into().unwrap(),
-        ),
-        _ => panic!("ZFP supports 1..4 non-unity dims"),
+        1 => zfp_field_1d(ptr::null_mut(), zt, dims[0]),
+        2 => zfp_field_2d(ptr::null_mut(), zt, dims[1], dims[0]),
+        3 => zfp_field_3d(ptr::null_mut(), zt, dims[2], dims[1], dims[0]),
+        _ => zfp_field_4d(ptr::null_mut(), zt, dims[3], dims[2], dims[1], dims[0]),
     };
-    assert!(!dummy_field.is_null());
+    if dummy_field.is_null() {
+        return None;
+    }
 
     // 2. Prepare the cd_values array like C code: u32 buffer
     let mut hdr_cd_values = vec![0u32; H5Z_ZFP_CD_NELMTS_MAX];
@@ -240,7 +231,6 @@ pub unsafe fn compute_hdr_cd_values(
 
     // 6. Write FULL header (critical!) into the hdr_cd_values[1..] buffer
     let hdr_bits = zfp_write_header(dummy_zstr, dummy_field, ZFP_HEADER_FULL as u32);
-    assert!(hdr_bits != 0);
 
     // 7. Flush and close (exactly like C)
     zfp_stream_flush(dummy_zstr);
@@ -248,12 +238,17 @@ pub unsafe fn compute_hdr_cd_values(
     stream_close(dummy_bstr);
     zfp_field_free(dummy_field);
 
+    // zfp writes nothing if a dimension is too large for the header
+    if hdr_bits == 0 {
+        return None;
+    }
+
     // 8. Compute hdr_bytes/hdr_cd_nelmts as in C
     let hdr_bytes = 1 + ((hdr_bits - 1) / 8);
     let mut hdr_cd_nelmts = 1 + ((hdr_bytes - 1) / std::mem::size_of::<u32>());
     hdr_cd_nelmts += 1; // for slot 0
 
-    (hdr_cd_values, hdr_cd_nelmts)
+    Some((hdr_cd_values, hdr_cd_nelmts))
 }
 
 /// Constructs a version word for the ZFP filter.
@@ -707,4 +702,32 @@ unsafe fn filter_zfp_decompress(
     *buf = outbuf;
     *buf_size = outbuf_size;
     outbuf_size
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_zfp_header_dims() {
+        let header = |dims: &[u64]| unsafe {
+            compute_hdr_cd_values(zfp_type_zfp_type_float, dims.len(), dims, ZfpMode::Reversible)
+        };
+        for dims in [&[7][..], &[7, 5], &[7, 5, 3], &[7, 5, 3, 2], &[1 << 12; 4]] {
+            let (cd_values, nelmts) = header(dims).unwrap();
+            let cfg = unsafe { parse_zfp_cdata(nelmts, cd_values.as_ptr()) }.unwrap();
+            // zfp has the fastest varying dimension first
+            let parsed: Vec<u64> = cfg.dims[..dims.len()].iter().rev().map(|&d| d as u64).collect();
+            assert_eq!(parsed, dims);
+        }
+        // not 1 to 4 dimensions
+        assert!(header(&[]).is_none());
+        assert!(header(&[2; 5]).is_none());
+        // empty, or more than fits in a zfp header
+        assert!(header(&[0]).is_none());
+        assert!(header(&[4, 0]).is_none());
+        assert!(header(&[(1 << 48) + 1]).is_none());
+        assert!(header(&[1 << 25, 2]).is_none());
+        assert!(header(&[4, 4, 4, (1 << 12) + 1]).is_none());
+    }
 }
