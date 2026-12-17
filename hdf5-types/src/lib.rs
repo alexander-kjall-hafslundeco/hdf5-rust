@@ -45,6 +45,21 @@ pub(crate) unsafe fn malloc(n: usize) -> *mut core::ffi::c_void {
     }
 }
 
+/// Allocates `n` bytes with [`malloc`] and never returns a null pointer.
+///
+/// A request for zero bytes allocates one byte, since `malloc(0)` may return null. If the
+/// allocation fails, [`std::alloc::handle_alloc_error`] is called, like for any other failed
+/// allocation in Rust.
+pub(crate) unsafe fn malloc_checked(n: usize) -> *mut core::ffi::c_void {
+    let ptr = malloc(n.max(1));
+    if ptr.is_null() {
+        let layout = std::alloc::Layout::from_size_align(n, 1)
+            .unwrap_or_else(|_| std::alloc::Layout::new::<u8>());
+        std::alloc::handle_alloc_error(layout);
+    }
+    ptr
+}
+
 pub(crate) unsafe fn free(ptr: *mut core::ffi::c_void) {
     cfg_if::cfg_if! {
         if #[cfg(any(feature = "h5-alloc", windows_dll))] {

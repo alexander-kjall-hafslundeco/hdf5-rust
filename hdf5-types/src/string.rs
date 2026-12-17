@@ -209,7 +209,7 @@ impl VarLenAscii {
     #[inline]
     pub fn new() -> Self {
         unsafe {
-            let ptr = crate::malloc(1).cast();
+            let ptr = crate::malloc_checked(1).cast();
             *ptr = 0;
             Self { ptr }
         }
@@ -217,7 +217,7 @@ impl VarLenAscii {
 
     #[inline]
     unsafe fn from_bytes(bytes: &[u8]) -> Self {
-        let ptr = crate::malloc(bytes.len() + 1).cast();
+        let ptr = crate::malloc_checked(bytes.len() + 1).cast();
         ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
         *ptr.add(bytes.len()) = 0;
         Self { ptr }
@@ -345,7 +345,7 @@ impl VarLenUnicode {
     #[inline]
     pub fn new() -> Self {
         unsafe {
-            let ptr = crate::malloc(1).cast();
+            let ptr = crate::malloc_checked(1).cast();
             *ptr = 0;
             Self { ptr }
         }
@@ -353,7 +353,7 @@ impl VarLenUnicode {
 
     #[inline]
     unsafe fn from_bytes(bytes: &[u8]) -> Self {
-        let ptr = crate::malloc(bytes.len() + 1).cast();
+        let ptr = crate::malloc_checked(bytes.len() + 1).cast();
         ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
         *ptr.add(bytes.len()) = 0;
         Self { ptr }

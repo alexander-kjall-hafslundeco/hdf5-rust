@@ -24,7 +24,8 @@ impl<T: Copy> VarLenArray<T> {
     /// - `p` must point to `len` consecutive properly initialized and aligned values of type `T`.
     pub unsafe fn from_parts(p: *const T, len: usize) -> Self {
         let (len, ptr) = if !p.is_null() && len != 0 {
-            let dst = crate::malloc(len * mem::size_of::<T>());
+            let size = len.checked_mul(mem::size_of::<T>()).expect("VarLenArray size overflow");
+            let dst = crate::malloc_checked(size);
             ptr::copy_nonoverlapping(p, dst.cast(), len);
             (len, dst)
         } else {
@@ -172,6 +173,15 @@ pub mod tests {
         assert_eq!(&*S::default(), &[]);
         assert!(S::default().is_empty());
         assert_eq!(S::default().len(), 0);
+    }
+
+    #[test]
+    pub fn test_vla_zero_sized_allocation() {
+        // a zero-byte allocation must not be mistaken for a failed one (or the reverse)
+        let a = VarLenArray::from_slice(&[(), (), ()]);
+        assert!(!a.as_ptr().is_null());
+        assert_eq!(a.len(), 3);
+        assert_eq!(a.clone().as_slice(), &[(), (), ()]);
     }
 
     #[test]
