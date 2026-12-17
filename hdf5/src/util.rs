@@ -67,8 +67,8 @@ pub unsafe fn h5_free_memory(mem: *mut c_void) {
 /// `func` must expect a pointer to a buffer and its size.
 /// If the pointer is null, `func` must return the length of the message.
 /// Otherwise, `func` must try to write a string into the buffer that is valid for constructing
-/// a `CStr` and contain valid UTF-8. It must succeed and return the length of the string if the
-/// buffer is large enough, or return a negative value if it is too small.
+/// a `CStr` and contain valid UTF-8. It must return the length of the whole string, also if
+/// only a part of it fits in the buffer, or a negative value on failure.
 #[doc(hidden)]
 pub unsafe fn get_h5_str<T, F>(func: F) -> Result<String>
 where
@@ -81,7 +81,10 @@ where
         Ok(String::new())
     } else {
         let mut buf = vec![0; len as usize];
-        func(buf.as_mut_ptr(), len as _);
+        let written: isize = func(buf.as_mut_ptr(), len as _).try_into().unwrap_or(-1);
+        ensure!(written >= 0, "failed to read string in get_h5_str()");
+        // the string no longer fits if it was replaced by a longer one between the two calls
+        ensure!(written < len, "string was truncated in get_h5_str()");
         // SAFETY: buf contains a valid UTF-8 C string
         Ok(string_from_cstr(buf.as_ptr()))
     }
@@ -89,13 +92,57 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+    use std::ffi::c_char;
     use std::ptr;
+
+    use libc::size_t;
 
     use hdf5_sys::h5e::H5Eget_msg;
 
     use crate::globals::H5E_CANTOPENOBJ;
 
     use super::{get_h5_str, string_from_cstr, to_cstring};
+
+    /// Models a libhdf5 string getter: copies at most `size - 1` bytes of the value picked by
+    /// the call counter and returns its whole length, or -1 for `None`.
+    fn getter<'a>(
+        values: &'a [Option<&'a str>], calls: &'a Cell<usize>,
+    ) -> impl Fn(*mut c_char, size_t) -> isize + 'a {
+        move |buf, size| {
+            let value = values[calls.get()];
+            calls.set(calls.get() + 1);
+            let Some(value) = value else { return -1 };
+            if !buf.is_null() && size > 0 {
+                let n = value.len().min(size - 1);
+                unsafe {
+                    ptr::copy_nonoverlapping(value.as_ptr(), buf.cast::<u8>(), n);
+                    *buf.add(n) = 0;
+                }
+            }
+            value.len() as isize
+        }
+    }
+
+    #[test]
+    pub fn test_get_h5_str_checks_both_calls() {
+        let get = |values: &[Option<&str>]| {
+            let calls = Cell::new(0);
+            unsafe { get_h5_str(getter(values, &calls)) }
+        };
+        assert_eq!(
+            get(&[Some("/data/source.h5"), Some("/data/source.h5")]).unwrap(),
+            "/data/source.h5"
+        );
+        assert_eq!(get(&[Some("")]).unwrap(), "");
+        assert_eq!(get(&[Some("longer"), Some("short")]).unwrap(), "short");
+        // the first call fails
+        assert!(get(&[None]).is_err());
+        // the second call fails
+        assert!(get(&[Some("/data/source.h5"), None]).is_err());
+        // the value grew between the calls and does not fit in the buffer
+        assert!(get(&[Some("/data/a.h5"), Some("/data/a.h5.longer")]).is_err());
+    }
 
     #[test]
     pub fn test_string_cstr() {
