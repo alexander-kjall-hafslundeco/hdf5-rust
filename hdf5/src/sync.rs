@@ -1,4 +1,4 @@
-use std::sync::LazyLock;
+use std::sync::Once;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(crate) use hdf5_sys::LOCK;
@@ -7,9 +7,19 @@ thread_local! {
     pub static SILENCED: AtomicBool = AtomicBool::new(false);
 }
 
-pub(crate) static LIBRARY_INIT: LazyLock<()> = LazyLock::new(|| {
-    let _guard = hdf5_sys::LOCK.lock();
-    unsafe {
+static LIBRARY_INIT: Once = Once::new();
+
+/// Initialises the HDF5 library on the first call.
+///
+/// `LOCK` is always taken before the `Once` is entered. A thread that already holds
+/// `LOCK` (which is public in `hdf5-sys`) can therefore not wait here for another thread
+/// that runs the initialisation and in turn waits for `LOCK`.
+pub(crate) fn ensure_library_init() {
+    if LIBRARY_INIT.is_completed() {
+        return;
+    }
+    let _guard = LOCK.lock();
+    LIBRARY_INIT.call_once(|| unsafe {
         // Ensure hdf5 does not invalidate handles which might
         // still be live on other threads on program exit
         ::hdf5_sys::h5::H5dont_atexit();
@@ -18,15 +28,15 @@ pub(crate) static LIBRARY_INIT: LazyLock<()> = LazyLock::new(|| {
         crate::error::silence_errors_no_sync(true);
         // Register filters lzf/blosc if available
         crate::hl::filters::register_filters();
-    }
-});
+    });
+}
 
 /// Guards the execution of the provided closure with a recursive static mutex.
 pub fn sync<T, F>(func: F) -> T
 where
     F: FnOnce() -> T,
 {
-    let _ = LazyLock::force(&LIBRARY_INIT);
+    ensure_library_init();
     SILENCED.with(|silence| {
         let is_silenced = silence.load(Ordering::Acquire);
         if !is_silenced {
@@ -57,6 +67,27 @@ mod tests {
         assert!(g3.is_some());
         let g4 = LOCK.lock();
         assert_eq!(*g4, ());
+    }
+
+    // A thread that holds the public lock of hdf5-sys while it calls into this crate must
+    // not deadlock with a thread that initialises the library. Only the first call in a
+    // process initialises it, so this is a smoke test unless it happens to run first.
+    #[test]
+    pub fn call_with_sys_lock_held() {
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                barrier.wait();
+                let _guard = hdf5_sys::LOCK.lock();
+                unsafe { hdf5_sys::h5::H5open() };
+                let _ = *crate::globals::H5P_ROOT;
+                let _ = h5lock!(*crate::globals::H5P_ROOT);
+            });
+            scope.spawn(|| {
+                barrier.wait();
+                let _ = h5lock!(*crate::globals::H5P_ROOT);
+            });
+        });
     }
 
     #[test]

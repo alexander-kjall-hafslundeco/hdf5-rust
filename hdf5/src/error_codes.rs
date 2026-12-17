@@ -75,9 +75,9 @@ macro_rules! error_codes {
             Other(hid_t),
         }
 
-        // Initialised from inside `h5lock`, which is only safe because `sync` forces
-        // `LIBRARY_INIT` before taking `LOCK`, so dereferencing the globals below cannot
-        // reach for the lock a second time.
+        // Initialised from inside `h5lock`, which is only safe because `sync` initialises
+        // the library before it runs the closure, so dereferencing the globals below
+        // cannot reach for the lock a second time.
         pub(crate) static $table: LazyLock<HashMap<hid_t, $name>> = LazyLock::new(|| {
             let mut map = HashMap::new();
             $(
