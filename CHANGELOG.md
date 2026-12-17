@@ -3,6 +3,7 @@
 ## hdf5 unreleased
 ## hdf5-derive unreleased
 ## hdf5-types unreleased
+- `Debug` and `Display` of `DynValue` print compounds and arrays nested deeper than 64 levels as `{...}` and `[...]` instead of overflowing the stack
 ## hdf5-sys unreleased
 ## hdf5-src unreleased
 

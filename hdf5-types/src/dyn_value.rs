@@ -20,6 +20,20 @@ fn write_raw<T: Copy>(out: &mut [u8], value: T) {
     }
 }
 
+/// The maximum nesting depth of compounds and arrays which is formatted by `Debug` and
+/// `Display`. Anything nested deeper is replaced by `...`, as the recursion of the formatting
+/// would otherwise only be bounded by the (possibly file-controlled) type descriptor.
+const MAX_FMT_DEPTH: usize = 64;
+
+/// A value which is formatted as an entry of a compound or an array at a given nesting depth.
+struct Nested<'a, 'b>(&'a DynValue<'b>, usize);
+
+impl Debug for Nested<'_, '_> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        self.0.fmt_nested(f, self.1)
+    }
+}
+
 unsafe trait DynDrop {
     fn dyn_drop(&mut self) {}
 }
@@ -339,13 +353,22 @@ impl Debug for RawStr<'_> {
     }
 }
 
-impl Debug for DynCompound<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+impl DynCompound<'_> {
+    fn fmt_nested(&self, f: &mut fmt::Formatter, depth: usize) -> fmt::Result {
+        if depth >= MAX_FMT_DEPTH {
+            return f.write_str("{...}");
+        }
         let mut b = f.debug_map();
         for (name, value) in self.iter() {
-            b.entry(&RawStr(name), &value);
+            b.entry(&RawStr(name), &Nested(&value, depth + 1));
         }
         b.finish()
+    }
+}
+
+impl Debug for DynCompound<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        self.fmt_nested(f, 0)
     }
 }
 
@@ -456,13 +479,22 @@ impl PartialEq for DynArray<'_> {
     }
 }
 
-impl Debug for DynArray<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+impl DynArray<'_> {
+    fn fmt_nested(&self, f: &mut fmt::Formatter, depth: usize) -> fmt::Result {
+        if depth >= MAX_FMT_DEPTH {
+            return f.write_str("[...]");
+        }
         let mut b = f.debug_list();
         for value in self.iter() {
-            b.entry(&value);
+            b.entry(&Nested(&value, depth + 1));
         }
         b.finish()
+    }
+}
+
+impl Debug for DynArray<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        self.fmt_nested(f, 0)
     }
 }
 
@@ -740,15 +772,21 @@ unsafe impl DynClone for DynValue<'_> {
     }
 }
 
-impl Debug for DynValue<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+impl DynValue<'_> {
+    fn fmt_nested(&self, f: &mut fmt::Formatter, depth: usize) -> fmt::Result {
         match self {
             Self::Scalar(x) => Debug::fmt(&x, f),
             Self::Enum(x) => Debug::fmt(&x, f),
-            Self::Compound(x) => Debug::fmt(&x, f),
-            Self::Array(x) => Debug::fmt(&x, f),
+            Self::Compound(x) => x.fmt_nested(f, depth),
+            Self::Array(x) => x.fmt_nested(f, depth),
             Self::String(x) => Debug::fmt(&x, f),
         }
+    }
+}
+
+impl Debug for DynValue<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        self.fmt_nested(f, 0)
     }
 }
 
@@ -1073,6 +1111,65 @@ mod tests {
 
         assert_ne!(val1, val2);
         assert_ne!(val2, val1);
+    }
+
+    #[test]
+    fn test_dyn_value_display_depth_limit() {
+        fn nested(depth: usize) -> TD {
+            let mut tp = TD::Integer(IntSize::U1);
+            for i in 0..depth {
+                tp = if i % 2 == 0 {
+                    TD::FixedArray(Box::new(tp), 1)
+                } else {
+                    let fields = vec![CompoundField::new("a", tp, 0, 0)];
+                    TD::Compound(CompoundType { fields, size: 1 })
+                };
+            }
+            tp
+        }
+
+        fn expected(depth: usize) -> String {
+            let mut s = if depth > MAX_FMT_DEPTH {
+                String::from(if (depth - MAX_FMT_DEPTH) % 2 == 0 { "{...}" } else { "[...]" })
+            } else {
+                String::from("7")
+            };
+            for i in depth.saturating_sub(MAX_FMT_DEPTH)..depth {
+                s = if i % 2 == 0 { format!("[{s}]") } else { format!("{{a: {s}}}") };
+            }
+            s
+        }
+
+        // everything is formatted up to the limit
+        for depth in [0, 1, 2, 3, MAX_FMT_DEPTH - 1, MAX_FMT_DEPTH] {
+            let tp = nested(depth);
+            assert_eq!(format!("{}", DynValue::new(&tp, &[7])), expected(depth));
+            assert!(!expected(depth).contains("..."));
+        }
+        assert_eq!(expected(2), "{a: [7]}");
+
+        // deeper levels are elided
+        for depth in [MAX_FMT_DEPTH + 1, MAX_FMT_DEPTH + 2] {
+            let tp = nested(depth);
+            assert_eq!(format!("{:?}", DynValue::new(&tp, &[7])), expected(depth));
+            assert!(expected(depth).contains("..."));
+        }
+
+        // a deeply nested value is formatted without exhausting the stack; the descriptor is
+        // leaked as dropping it is recursive as well
+        let handle = std::thread::Builder::new().stack_size(2 << 20).spawn(|| {
+            let mut tp = TD::Integer(IntSize::U1);
+            for _ in 0..5000 {
+                tp = TD::FixedArray(Box::new(tp), 1);
+            }
+            let tp: &'static TD = Box::leak(Box::new(tp));
+            (format!("{}", DynValue::new(tp, &[7])), format!("{:#?}", DynValue::new(tp, &[7])))
+        });
+        let (flat, pretty) = handle.unwrap().join().unwrap();
+        let open = "[".repeat(MAX_FMT_DEPTH);
+        let close = "]".repeat(MAX_FMT_DEPTH);
+        assert_eq!(flat, format!("{open}[...]{close}"));
+        assert!(pretty.len() < 100_000);
     }
 
     #[test]
