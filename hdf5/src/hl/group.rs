@@ -1,3 +1,4 @@
+use std::ffi::CStr;
 use std::fmt::{self, Debug};
 use std::ops::Deref;
 
@@ -17,7 +18,7 @@ use hdf5_sys::{
 
 use crate::globals::H5P_LINK_CREATE;
 use crate::hl::dataset::Maybe;
-use crate::hl::iteration::visit;
+use crate::hl::iteration::{utf8_name, visit};
 use crate::hl::plist::group_create::{GroupCreate, GroupCreateBuilder};
 use crate::hl::plist::link_create::{CharEncoding, LinkCreate, LinkCreateBuilder};
 use crate::internal_prelude::*;
@@ -558,6 +559,10 @@ impl Group {
     /// Returns the first error returned by `op`. Returns the HDF5 error if the
     /// iteration itself fails, for example when traversing by
     /// [`IndexType::CreationOrder`] on a group that does not track link creation order.
+    /// Returns an error, without calling `op` for that link or any later one, if a link
+    /// name is not valid UTF-8. [`groups`](Self::groups), [`datasets`](Self::datasets) and
+    /// [`committed_datatypes`](Self::committed_datatypes) still open the members of such
+    /// a group.
     ///
     /// # Panics
     ///
@@ -676,10 +681,21 @@ impl Group {
     /// # Ok::<(), hdf5_metno::Error>(())
     /// ```
     pub fn iter_visit_from<B, F>(
-        &self, cursor: IterationCursor, op: F,
+        &self, cursor: IterationCursor, mut op: F,
     ) -> Result<Option<(B, IterationCursor)>>
     where
         F: FnMut(&str, LinkInfo) -> Result<Option<B>>,
+    {
+        self.visit_links(cursor, |name, info| op(utf8_name(name, "link")?, info))
+    }
+
+    /// As [`iter_visit_from`](Self::iter_visit_from), with the link names as stored in the
+    /// file. They need not be valid UTF-8.
+    fn visit_links<B, F>(
+        &self, cursor: IterationCursor, op: F,
+    ) -> Result<Option<(B, IterationCursor)>>
+    where
+        F: FnMut(&CStr, LinkInfo) -> Result<Option<B>>,
     {
         visit(
             cursor,
@@ -700,12 +716,15 @@ impl Group {
 
     fn get_all_of_type(&self, loc_type: LocationType) -> Result<Vec<Location>> {
         let mut objects = vec![];
-        self.iter_visit_default(|name, _| {
-            let info = self.loc_info_by_name(name)?;
+        let cursor = IterationCursor::start(IndexType::default(), IterationOrder::default());
+        // The name is passed back to HDF5 byte for byte, so this also works for link names
+        // that are not valid UTF-8.
+        self.visit_links(cursor, |name, _| {
+            let info = self.loc_info_by_cname(name)?;
             if info.loc_type == loc_type {
                 objects.push(self.open_by_token(info.token)?);
             }
-            Ok(())
+            Ok(None::<()>)
         })?;
         Ok(objects)
     }
@@ -758,11 +777,19 @@ impl Group {
     }
 
     /// Returns the names of all links in the group by name in native order, non-recursively.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a link name is not valid UTF-8.
     pub fn member_names(&self) -> Result<Vec<String>> {
         self.member_names_by(IndexType::default(), IterationOrder::default())
     }
 
     /// Returns the names of all links in the group along `index_type` in `iteration_order`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a link name is not valid UTF-8.
     pub fn member_names_by(
         &self, index_type: IndexType, iteration_order: IterationOrder,
     ) -> Result<Vec<String>> {
@@ -776,6 +803,10 @@ impl Group {
 
     /// Returns the name and [`LinkInfo`] of all links in the group along `index_type` in
     /// `iteration_order`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a link name is not valid UTF-8.
     pub fn links(
         &self, index_type: IndexType, iteration_order: IterationOrder,
     ) -> Result<Vec<(String, LinkInfo)>> {
@@ -1544,6 +1575,124 @@ pub mod tests {
             let (found, visited) = find("z");
             assert_eq!(found, None);
             assert_eq!(visited, ["a", "b", "c"]);
+        })
+    }
+
+    #[test]
+    pub fn test_non_utf8_link_names() {
+        use hdf5_sys::h5l::H5Lmove;
+        use std::ffi::CStr;
+
+        // any HDF5 writer can produce link names that are not valid UTF-8
+        fn rename(group: &Group, from: &CStr, to: &CStr) {
+            h5call!(H5Lmove(
+                group.id(),
+                from.as_ptr(),
+                group.id(),
+                to.as_ptr(),
+                H5P_DEFAULT,
+                H5P_DEFAULT
+            ))
+            .unwrap();
+        }
+
+        fn assert_invalid_name<T: std::fmt::Debug>(res: Result<T>, lossy: &str) {
+            let err = res.unwrap_err();
+            let expected = format!("link name is not valid UTF-8: {lossy:?}");
+            assert!(matches!(err, Error::Internal(ref msg) if *msg == expected), "{err:?}");
+        }
+
+        with_tmp_file(|file| {
+            // one invalid name among valid ones
+            let g = file.create_group("one").unwrap();
+            g.new_dataset::<i32>().create("a").unwrap().write_scalar(&1).unwrap();
+            g.new_dataset::<i32>().create("b").unwrap().write_scalar(&2).unwrap();
+            g.new_dataset::<i32>().create("c").unwrap().write_scalar(&3).unwrap();
+            assert_eq!(g.member_names().unwrap(), ["a", "b", "c"]);
+            rename(&g, c"b", c"b\xff");
+
+            // a lossy name is never handed out: the calls fail as a whole
+            assert_invalid_name(g.member_names(), "b\u{fffd}");
+            assert_invalid_name(
+                g.member_names_by(IndexType::Name, IterationOrder::Decreasing),
+                "b\u{fffd}",
+            );
+            assert_invalid_name(g.links(IndexType::Name, IterationOrder::Increasing), "b\u{fffd}");
+            let mut visited = vec![];
+            let res = g.iter_visit(IndexType::Name, IterationOrder::Increasing, |name, _| {
+                visited.push(name.to_owned());
+                Ok(())
+            });
+            assert_invalid_name(res, "b\u{fffd}");
+            assert_eq!(visited, ["a"]);
+            let mut visited = vec![];
+            let res = g.iter_visit_default(|name, _| {
+                visited.push(name.to_owned());
+                Ok(())
+            });
+            assert_invalid_name(res, "b\u{fffd}");
+            assert!(visited.iter().all(|name| name == "a" || name == "c"), "{visited:?}");
+            assert_invalid_name(
+                g.find_link(IndexType::Name, IterationOrder::Increasing, |name, _| {
+                    Ok((name == "c").then_some(()))
+                }),
+                "b\u{fffd}",
+            );
+            // a search that ends before the invalid name is not affected
+            let found = g
+                .find_link(IndexType::Name, IterationOrder::Increasing, |name, _| {
+                    Ok((name == "a").then(|| name.to_owned()))
+                })
+                .unwrap();
+            assert_eq!(found.as_deref(), Some("a"));
+            let cursor = IterationCursor::start(IndexType::Name, IterationOrder::Increasing);
+            assert_invalid_name(
+                g.iter_visit_from(cursor.skip(1), |_, _| Ok(None::<()>)),
+                "b\u{fffd}",
+            );
+            let (name, _) = g
+                .iter_visit_from(cursor.skip(2), |name, _| Ok(Some(name.to_owned())))
+                .unwrap()
+                .unwrap();
+            assert_eq!(name, "c");
+
+            // the members themselves are still all there
+            assert_eq!(g.len(), 3);
+            let mut values: Vec<i32> =
+                g.datasets().unwrap().iter().map(|ds| ds.read_scalar().unwrap()).collect();
+            values.sort_unstable();
+            assert_eq!(values, [1, 2, 3]);
+            assert_eq!(g.groups().unwrap().len(), 0);
+
+            // two datasets whose names differ only in an invalid byte, and a third whose
+            // name is what a lossy conversion would turn both of them into
+            let g = file.create_group("datasets").unwrap();
+            g.new_dataset::<i32>().create("a").unwrap().write_scalar(&111).unwrap();
+            g.new_dataset::<i32>().create("b").unwrap().write_scalar(&222).unwrap();
+            g.new_dataset::<i32>().create("key\u{fffd}").unwrap().write_scalar(&999).unwrap();
+            rename(&g, c"a", c"key\xff");
+            rename(&g, c"b", c"key\xfe");
+
+            assert_invalid_name(g.member_names(), "key\u{fffd}");
+            let mut values: Vec<i32> =
+                g.datasets().unwrap().iter().map(|ds| ds.read_scalar().unwrap()).collect();
+            values.sort_unstable();
+            assert_eq!(values, [111, 222, 999]);
+            assert_eq!(g.groups().unwrap().len(), 0);
+
+            // a group with an invalid name next to a dataset with the lossy form of it
+            let g = file.create_group("mixed").unwrap();
+            g.create_group("x").unwrap().new_attr::<i32>().create("tag").unwrap();
+            g.new_dataset::<i32>().create("x\u{fffd}").unwrap();
+            g.commit_datatype("t", &Datatype::from_type::<i32>().unwrap()).unwrap();
+            rename(&g, c"x", c"x\xff");
+            rename(&g, c"t", c"t\xff");
+
+            let groups = g.groups().unwrap();
+            assert_eq!(groups.len(), 1);
+            assert_eq!(groups[0].attr_names().unwrap(), ["tag"]);
+            assert_eq!(g.datasets().unwrap().len(), 1);
+            assert_eq!(g.committed_datatypes().unwrap().len(), 1);
         })
     }
 

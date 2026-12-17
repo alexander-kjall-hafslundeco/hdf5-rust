@@ -1,3 +1,4 @@
+use std::ffi::CStr;
 use std::fmt::{self, Debug};
 use std::mem::MaybeUninit;
 use std::ops::Deref;
@@ -28,7 +29,7 @@ use hdf5_sys::{
 use crate::internal_prelude::*;
 
 use super::attribute::{AttrInfo, AttributeBuilderEmpty};
-use super::iteration::visit;
+use super::iteration::{utf8_name, visit};
 
 /// Named location (file, group, dataset, named datatype).
 #[repr(transparent)]
@@ -180,12 +181,20 @@ impl Location {
     }
 
     /// Returns the names of all attributes of the object, in increasing name order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if an attribute name is not valid UTF-8.
     pub fn attr_names(&self) -> Result<Vec<String>> {
         self.attr_names_by(IndexType::Name, IterationOrder::Increasing)
     }
 
     /// Returns the names of all attributes of the object along `index_type` in
     /// `iteration_order`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if an attribute name is not valid UTF-8.
     pub fn attr_names_by(
         &self, index_type: IndexType, iteration_order: IterationOrder,
     ) -> Result<Vec<String>> {
@@ -199,6 +208,10 @@ impl Location {
 
     /// Returns the name and [`AttrInfo`] of all attributes of the object along `index_type`
     /// in `iteration_order`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if an attribute name is not valid UTF-8.
     pub fn attrs(
         &self, index_type: IndexType, iteration_order: IterationOrder,
     ) -> Result<Vec<(String, AttrInfo)>> {
@@ -227,6 +240,8 @@ impl Location {
     ///
     /// Returns the first error returned by `op`, or the HDF5 error if the iteration
     /// itself fails.
+    /// Returns an error, without calling `op` for that attribute or any later one, if
+    /// an attribute name is not valid UTF-8.
     ///
     /// # Panics
     ///
@@ -319,7 +334,7 @@ impl Location {
     ///
     /// As for [`iter_attrs`](Self::iter_attrs).
     pub fn iter_attrs_from<B, F>(
-        &self, cursor: IterationCursor, op: F,
+        &self, cursor: IterationCursor, mut op: F,
     ) -> Result<Option<(B, IterationCursor)>>
     where
         F: FnMut(&str, AttrInfo) -> Result<Option<B>>,
@@ -327,7 +342,7 @@ impl Location {
         visit(
             cursor,
             || Ok(self.loc_info()?.num_attrs as u64),
-            op,
+            |name, info| op(utf8_name(name, "attribute")?, info),
             |index_type, iteration_order, position, callback, op_data| unsafe {
                 H5Aiterate2(
                     self.id(),
@@ -364,6 +379,12 @@ impl Location {
     /// Returns an error if the name is invalid.
     pub fn loc_info_by_name(&self, name: &str) -> Result<LocationInfo> {
         let name = to_cstring(name)?;
+        H5O_get_info_by_name(self.id(), name.as_ptr(), true)
+    }
+
+    /// As [`loc_info_by_name`](Self::loc_info_by_name), for a name as stored in the file,
+    /// which need not be valid UTF-8.
+    pub(crate) fn loc_info_by_cname(&self, name: &CStr) -> Result<LocationInfo> {
         H5O_get_info_by_name(self.id(), name.as_ptr(), true)
     }
 
@@ -848,6 +869,57 @@ pub mod tests {
                 let data: Vec<i32> = copied.read_1d().unwrap().to_vec();
                 assert_eq!(data, vec![100, 200, 300]);
             })
+        })
+    }
+
+    #[test]
+    pub fn test_non_utf8_attr_names() {
+        use hdf5_sys::h5a::H5Arename;
+
+        with_tmp_file(|file| {
+            for (name, value) in [("a", 1), ("b", 2), ("c", 3)] {
+                file.new_attr::<i32>().create(name).unwrap().write_scalar(&value).unwrap();
+            }
+            assert_eq!(file.attr_names().unwrap(), ["a", "b", "c"]);
+            // any HDF5 writer can produce attribute names that are not valid UTF-8
+            h5call!(H5Arename(file.id(), c"b".as_ptr(), c"b\xff".as_ptr())).unwrap();
+
+            let assert_invalid_name = |err: Error| {
+                let expected = "attribute name is not valid UTF-8: \"b\u{fffd}\"";
+                assert!(matches!(err, Error::Internal(ref msg) if msg == expected), "{err:?}");
+            };
+            // a lossy name is never handed out: the calls fail as a whole
+            assert_invalid_name(file.attr_names().unwrap_err());
+            assert_invalid_name(
+                file.attr_names_by(IndexType::Name, IterationOrder::Decreasing).unwrap_err(),
+            );
+            assert_invalid_name(
+                file.attrs(IndexType::Name, IterationOrder::Increasing).unwrap_err(),
+            );
+            let mut visited = vec![];
+            let err = file
+                .iter_attrs(IndexType::Name, IterationOrder::Increasing, |name, _| {
+                    visited.push(name.to_owned());
+                    Ok(())
+                })
+                .unwrap_err();
+            assert_invalid_name(err);
+            assert_eq!(visited, ["a"]);
+            let cursor = IterationCursor::start(IndexType::Name, IterationOrder::Increasing);
+            assert_invalid_name(
+                file.iter_attrs_from(cursor.skip(1), |_, _| Ok(None::<()>)).unwrap_err(),
+            );
+            // a search that ends before the invalid name is not affected
+            let found = file
+                .find_attr(IndexType::Name, IterationOrder::Increasing, |name, _| {
+                    Ok((name == "a").then(|| name.to_owned()))
+                })
+                .unwrap();
+            assert_eq!(found.as_deref(), Some("a"));
+
+            // the attributes with valid names can still be opened
+            assert_eq!(file.attr("a").unwrap().read_scalar::<i32>().unwrap(), 1);
+            assert_eq!(file.attr("c").unwrap().read_scalar::<i32>().unwrap(), 3);
         })
     }
 

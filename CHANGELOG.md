@@ -1,6 +1,8 @@
 # Changelog
 
 ## hdf5 unreleased
+- **Breaking:** Iterating over the links of a group or the attributes of an object now returns `Err` if a link or attribute name in the file is not valid UTF-8, where it used to pass on the name with invalid sequences replaced by U+FFFD. Such a name could not be used to open the object or attribute again, and could open a different one. This affects `Group::iter_visit`, `iter_visit_default`, `iter_visit_from`, `find_link`, `member_names`, `member_names_by` and `links`, and `Location::iter_attrs`, `iter_attrs_from`, `find_attr`, `attr_names`, `attr_names_by` and `attrs`. The iteration stops at the first such name (`find_link`, `find_attr` and the `_from` methods are unaffected if they return before reaching it)
+- Fixed `Group::groups`, `Group::datasets` and `Group::committed_datatypes` failing, or returning the wrong objects, for a group that has a link name which is not valid UTF-8; they now return all members of such a group
 ## hdf5-derive unreleased
 ## hdf5-types unreleased
 ## hdf5-sys unreleased

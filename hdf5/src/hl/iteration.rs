@@ -1,6 +1,7 @@
 //! Traversal of the links of a group and the attributes of an object.
 
 use std::any::Any;
+use std::ffi::CStr;
 use std::panic::{self, AssertUnwindSafe};
 use std::ptr::addr_of_mut;
 
@@ -108,10 +109,27 @@ impl IterationCursor {
     }
 }
 
+/// Returns the name of a link or an attribute (`kind`) as a `&str`.
+///
+/// # Errors
+///
+/// Returns an error if the name is not valid UTF-8. HDF5 does not check names against any
+/// character set, and a name with invalid sequences replaced could not be used to find the
+/// item again, or would find a different one.
+pub(crate) fn utf8_name<'a>(name: &'a CStr, kind: &str) -> Result<&'a str> {
+    name.to_str()
+        .map_err(|_| format!("{kind} name is not valid UTF-8: {:?}", name.to_string_lossy()).into())
+}
+
 pub(crate) type Callback<I> =
     unsafe extern "C" fn(hid_t, *const c_char, *const I, *mut c_void) -> herr_t;
 
 /// Drives an HDF5 iteration from `cursor` until `op` returns a value.
+///
+/// `op` receives the name exactly as stored in the file, which need not be valid UTF-8.
+/// A name that is used to look the item up again must be passed back to HDF5 unchanged;
+/// a lossy conversion can name a different item, or none. Use [`utf8_name`] before
+/// handing a name to the caller as a `&str`.
 ///
 /// `iterate` makes the C call with the index type, the order, the position, the
 /// callback and its data. `count` is consulted only for a cursor past the start,
@@ -121,7 +139,7 @@ pub(crate) fn visit<I, T, B, F, N, C>(
 ) -> Result<Option<(B, IterationCursor)>>
 where
     T: for<'a> From<&'a I>,
-    F: FnMut(&str, T) -> Result<Option<B>>,
+    F: FnMut(&CStr, T) -> Result<Option<B>>,
     N: FnOnce() -> Result<u64>,
     C: FnOnce(H5_index_t, H5_iter_order_t, *mut hsize_t, Callback<I>, *mut c_void) -> herr_t,
 {
@@ -142,7 +160,7 @@ where
     ) -> herr_t
     where
         T: for<'a> From<&'a I>,
-        F: FnMut(&str, T) -> Result<Option<B>>,
+        F: FnMut(&CStr, T) -> Result<Option<B>>,
     {
         // SAFETY: op_data is the pointer to the OpData passed to the C call below, which
         // outlives that call, and HDF5 does not run the callback concurrently
@@ -153,11 +171,11 @@ where
             assert!(!name.is_null(), "iteration: null name ptr");
             // SAFETY: HDF5 passes a nul-terminated name that is valid for the duration of
             // the callback
-            let name = unsafe { std::ffi::CStr::from_ptr(name) };
+            let name = unsafe { CStr::from_ptr(name) };
             // SAFETY: HDF5 passes a pointer to the item info that is valid for the duration
             // of the callback
             let info = unsafe { info.as_ref() }.expect("iteration: null info ptr");
-            (data.op)(name.to_string_lossy().as_ref(), T::from(info))
+            (data.op)(name, T::from(info))
         }));
         match visited {
             Ok(Ok(None)) => 0,
