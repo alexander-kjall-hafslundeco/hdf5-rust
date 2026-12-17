@@ -703,7 +703,8 @@ impl<'a> DynValue<'a> {
         match tp {
             Integer(size) | Unsigned(size) => DynInteger::read(buf, true, *size).into(),
             Float(size) => DynFloat::read(buf, *size).into(),
-            Boolean => DynScalar::Boolean(read_raw(buf)).into(),
+            // Any byte other than 0 or 1 is not a valid `bool`, so read it as an integer
+            Boolean => DynScalar::Boolean(read_raw::<u8>(buf) != 0).into(),
             Enum(tp) => DynEnum::new(tp, DynInteger::read(buf, tp.signed, tp.size)).into(),
             Compound(tp) => DynCompound::new(tp, buf).into(),
             FixedArray(tp, n) => DynArray::new(tp, buf, Some(*n)).into(),
@@ -1073,6 +1074,27 @@ mod tests {
 
         assert_ne!(val1, val2);
         assert_ne!(val2, val1);
+    }
+
+    #[test]
+    fn test_dyn_value_bool_from_any_byte() {
+        for byte in 0..=u8::MAX {
+            let buf = [std::hint::black_box(byte)];
+            let DynValue::Scalar(DynScalar::Boolean(value)) = DynValue::new(&TD::Boolean, &buf)
+            else {
+                panic!("expected a boolean")
+            };
+            let value = std::hint::black_box(value);
+            assert_eq!(value, byte != 0);
+            // must be a valid `bool`, i.e. either 0 or 1
+            assert_eq!(value as u8, u8::from(byte != 0));
+            assert_eq!(format!("{}", DynValue::new(&TD::Boolean, &buf)), (byte != 0).to_string());
+        }
+
+        let val = unsafe { OwnedDynValue::from_raw(TD::Boolean, Box::new([2])) };
+        assert_eq!(val, OwnedDynValue::new(true));
+        let cloned = val.clone();
+        assert_eq!(unsafe { cloned.get_buf() }, &[1]);
     }
 
     #[test]
