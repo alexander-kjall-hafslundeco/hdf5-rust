@@ -745,6 +745,8 @@ impl Filter {
     }
 
     pub(crate) fn extract_pipeline(plist_id: hid_t) -> Result<Vec<Self>> {
+        // H5Pget_filter2 refuses to return more values than this
+        const MAX_CD_NELMTS: usize = 256;
         let mut filters = Vec::new();
         let mut name: Vec<c_char> = vec![0; 257];
         let mut cd_values: Vec<c_uint> = vec![0; 32];
@@ -763,6 +765,33 @@ impl Filter {
                     name.as_mut_ptr(),
                     ptr::null_mut(),
                 ));
+                if cd_nelmts as usize > cd_values.len() {
+                    // H5Pget_filter2 reports the number of values the filter has, not the
+                    // number it copied: fetch them all with a buffer that is large enough
+                    ensure!(
+                        cd_nelmts as usize <= MAX_CD_NELMTS,
+                        "too many cd_values for filter {}: {}",
+                        filter_id,
+                        cd_nelmts
+                    );
+                    cd_values.resize(cd_nelmts as _, 0);
+                    h5try!(H5Pget_filter2(
+                        plist_id,
+                        idx as _,
+                        addr_of_mut!(flags),
+                        addr_of_mut!(cd_nelmts),
+                        cd_values.as_mut_ptr(),
+                        0,
+                        ptr::null_mut(),
+                        ptr::null_mut(),
+                    ));
+                    ensure!(
+                        cd_nelmts as usize <= cd_values.len(),
+                        "invalid number of cd_values for filter {}: {}",
+                        filter_id,
+                        cd_nelmts
+                    );
+                }
                 let cdata = &cd_values[..(cd_nelmts as _)];
                 let flt = Self::from_raw(filter_id, cdata)?;
                 filters.push(flt);
@@ -921,6 +950,41 @@ mod tests {
             validate_filters(&[bad_filter], H5T_class_t::H5T_INTEGER),
             "Filter not available"
         );
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_extract_pipeline_many_cd_values() -> Result<()> {
+        use hdf5_sys::h5p::H5Pset_filter;
+        use hdf5_sys::h5z::H5Z_FLAG_OPTIONAL;
+
+        // around and above the 32 cd_values that `extract_pipeline` has room for at first,
+        // as found in files written with third-party filters
+        for n in [32, 33, 100, 256] {
+            let cd_values: Vec<u32> = (0..n).collect();
+            let plist = DatasetCreate::try_new()?;
+            h5call!(H5Pset_filter(
+                plist.id(),
+                4242,
+                H5Z_FLAG_OPTIONAL,
+                cd_values.len(),
+                cd_values.as_ptr()
+            ))?;
+            assert_eq!(Filter::extract_pipeline(plist.id())?, vec![Filter::user(4242, &cd_values)]);
+        }
+
+        // more than H5Pget_filter2 can return: an error, not a panic
+        let cd_values = vec![0_u32; 257];
+        let plist = DatasetCreate::try_new()?;
+        h5call!(H5Pset_filter(
+            plist.id(),
+            4242,
+            H5Z_FLAG_OPTIONAL,
+            cd_values.len(),
+            cd_values.as_ptr()
+        ))?;
+        assert_err!(Filter::extract_pipeline(plist.id()), "too many cd_values for filter 4242");
 
         Ok(())
     }
