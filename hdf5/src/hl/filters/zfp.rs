@@ -292,6 +292,8 @@ unsafe fn make_version_word() -> u32 {
 struct ZfpConfig {
     pub ndims: c_int,
     pub typesize: size_t,
+    /// Scalar type in the zfp header; not the same number as `typesize`.
+    pub zfp_type: zfp_type,
     pub dims: [size_t; 4],
     pub mode: c_uint,
     pub rate: f64,
@@ -451,7 +453,7 @@ pub unsafe fn parse_zfp_cdata(cd_nelmts: usize, cd_values: *const c_uint) -> Opt
     zfp_stream_close(zstr);
     stream_close(bstr);
 
-    Some(ZfpConfig { ndims, typesize, dims, mode, rate, precision, accuracy })
+    Some(ZfpConfig { ndims, typesize, zfp_type: zt, dims, mode, rate, precision, accuracy })
 }
 
 /// Applies the ZFP filter for compression or decompression.
@@ -504,7 +506,7 @@ unsafe fn filter_zfp_compress(
 
     match cfg.mode {
         ZFP_MODE_RATE => {
-            zfp_stream_set_rate(zfp_stream, cfg.rate, cfg.typesize as _, cfg.ndims as _, 0);
+            zfp_stream_set_rate(zfp_stream, cfg.rate, cfg.zfp_type, cfg.ndims as _, 0);
         }
         ZFP_MODE_PRECISION => {
             zfp_stream_set_precision(zfp_stream, cfg.precision);
@@ -609,7 +611,7 @@ unsafe fn filter_zfp_decompress(
 
     match cfg.mode {
         ZFP_MODE_RATE => {
-            zfp_stream_set_rate(zfp_stream, cfg.rate, cfg.typesize as _, cfg.ndims as _, 0);
+            zfp_stream_set_rate(zfp_stream, cfg.rate, cfg.zfp_type, cfg.ndims as _, 0);
         }
         ZFP_MODE_PRECISION => {
             zfp_stream_set_precision(zfp_stream, cfg.precision);
@@ -707,4 +709,79 @@ unsafe fn filter_zfp_decompress(
     *buf = outbuf;
     *buf_size = outbuf_size;
     outbuf_size
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Runs the filter on a copy of `input`, the way libhdf5 calls it.
+    fn run_filter(flags: c_uint, cd_values: &[u32], input: &[u8]) -> Option<Vec<u8>> {
+        h5lock!({
+            let mut buf_size = input.len();
+            let mut buf = libc::malloc(input.len().max(1));
+            assert!(!buf.is_null());
+            ptr::copy_nonoverlapping(input.as_ptr(), buf.cast::<u8>(), input.len());
+            let nbytes = filter_zfp(
+                flags,
+                cd_values.len(),
+                cd_values.as_ptr(),
+                input.len(),
+                addr_of_mut!(buf_size),
+                addr_of_mut!(buf),
+            );
+            let output = (nbytes != 0)
+                .then(|| slice::from_raw_parts(buf.cast::<u8>().cast_const(), nbytes).to_vec());
+            libc::free(buf);
+            output
+        })
+    }
+
+    /// Compresses `data` at a fixed rate with zfp alone, as any other reader or writer would.
+    fn zfp_reference<T: Copy>(data: &[T], zt: zfp_type, rate: f64) -> Vec<u8> {
+        unsafe {
+            let mut data = data.to_vec();
+            let field = zfp_field_1d(data.as_mut_ptr().cast(), zt, data.len());
+            let zfp = zfp_stream_open(ptr::null_mut());
+            zfp_stream_set_rate(zfp, rate, zt, 1, 0);
+            let mut out = vec![0_u8; zfp_stream_maximum_size(zfp, field)];
+            let stream = stream_open(out.as_mut_ptr().cast(), out.len());
+            zfp_stream_set_bit_stream(zfp, stream);
+            zfp_stream_rewind(zfp);
+            let size = zfp_compress(zfp, field);
+            stream_close(stream);
+            zfp_stream_close(zfp);
+            zfp_field_free(field);
+            assert_ne!(size, 0);
+            out.truncate(size);
+            out
+        }
+    }
+
+    #[test]
+    fn test_zfp_rate_scalar_type() {
+        // Rates below the smallest block zfp allows are raised to it: 9 bits per block for
+        // floats and 12 for doubles. The stream must have the rate that the header announces.
+        let floats: Vec<f32> = [64.0, 2.0, 1024.0, 0.5].repeat(256);
+        let doubles: Vec<f64> = floats.iter().map(|&x| f64::from(x)).collect();
+        for rate in [0.5, 2.25, 2.5, 2.75, 3.0, 8.0] {
+            let mode = ZfpMode::FixedRate(rate);
+
+            let (cd_values, _) =
+                unsafe { compute_hdr_cd_values(zfp_type_zfp_type_float, 1, &[1024], mode) };
+            let bytes: Vec<u8> = floats.iter().flat_map(|x| x.to_ne_bytes()).collect();
+            let stream = run_filter(0, &cd_values, &bytes).unwrap();
+            assert_eq!(stream, zfp_reference(&floats, zfp_type_zfp_type_float, rate), "{rate}");
+            let decoded = run_filter(H5Z_FLAG_REVERSE, &cd_values, &stream).unwrap();
+            assert_eq!(decoded.len(), bytes.len());
+
+            let (cd_values, _) =
+                unsafe { compute_hdr_cd_values(zfp_type_zfp_type_double, 1, &[1024], mode) };
+            let bytes: Vec<u8> = doubles.iter().flat_map(|x| x.to_ne_bytes()).collect();
+            let stream = run_filter(0, &cd_values, &bytes).unwrap();
+            assert_eq!(stream, zfp_reference(&doubles, zfp_type_zfp_type_double, rate), "{rate}");
+            let decoded = run_filter(H5Z_FLAG_REVERSE, &cd_values, &stream).unwrap();
+            assert_eq!(decoded.len(), bytes.len());
+        }
+    }
 }

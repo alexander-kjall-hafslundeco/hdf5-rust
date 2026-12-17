@@ -1086,8 +1086,7 @@ mod tests {
                 .with_data(&data)
                 .chunk((2, 5, 5, 1, 1))
                 .zfp_accuracy(0.125, vec![2, 5, 5, 1, 1], 4)
-                .create("zfp_precision_1d")
-                .unwrap_err();
+                .create("zfp_precision_1d");
 
             assert_err!(bad_result, "ZFP filter supports up to 4D data only");
         });
@@ -1218,5 +1217,26 @@ mod tests {
         });
 
         Ok(())
+    }
+
+    #[test]
+    #[cfg(feature = "zfp")]
+    fn test_zfp_rate_below_minimum() {
+        // 2.75 bits per value is 11 bits per block of four floats, and that is what the zfp
+        // header in the file says: 256 blocks take 352 bytes.
+        with_tmp_file(|file| {
+            let data = ndarray::Array1::<f32>::from_iter([64.0, 2.0, 1024.0, 0.5].repeat(256));
+            let ds = file
+                .new_dataset_builder()
+                .with_data(&data)
+                .chunk((1024,))
+                .zfp_rate(2.75, vec![1024], 4)
+                .create("zfp_rate")
+                .unwrap();
+            let chunk = ds.chunk_info(0).unwrap();
+            assert_eq!(chunk.filter_mask, 0);
+            assert_eq!(chunk.size, 352);
+            assert_eq!(ds.read_raw::<f32>().unwrap().len(), 1024);
+        });
     }
 }

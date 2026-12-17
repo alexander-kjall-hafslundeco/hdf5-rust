@@ -1,6 +1,7 @@
 # Changelog
 
 ## hdf5 unreleased
+- **Breaking:** The zfp filter now passes the scalar type, not the element size, to `zfp_stream_set_rate`. `f32` datasets that earlier versions of this crate wrote in fixed-rate mode at 9 to 11 bits per block (1-D below 3 bits per value, 2-D below 0.75) never matched their zfp header and are no longer read back as they were written; files from conforming zfp writers at those rates are now read correctly
 ## hdf5-derive unreleased
 ## hdf5-types unreleased
 ## hdf5-sys unreleased
