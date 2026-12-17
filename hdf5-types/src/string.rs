@@ -81,7 +81,8 @@ macro_rules! impl_string_traits {
         impl<'a $(,const $N: usize)*> Hash for $ty {
             #[inline]
             fn hash<H: Hasher>(&self, hasher: &mut H) {
-                Hash::hash(&self.as_bytes(), hasher)
+                // must be the hash of `str`, as required by `Borrow<str>`
+                Hash::hash(self.as_str(), hasher)
             }
         }
 
@@ -779,7 +780,7 @@ pub mod tests {
             assert_eq!($s.clone().as_bytes(), $s.as_bytes());
             let (mut h1, mut h2) = (DefaultHasher::new(), DefaultHasher::new());
             $s.hash(&mut h1);
-            $bytes.hash(&mut h2);
+            $s.as_str().hash(&mut h2);
             assert_eq!(h1.finish(), h2.finish());
             assert_eq!(format!("{}", $s), $s.as_str());
             assert_eq!(format!("{:?}", $s), format!("{:?}", $s.as_str()));
@@ -847,6 +848,42 @@ pub mod tests {
 
     test_quickcheck_unicode!(test_quickcheck_vu, VU);
     test_quickcheck_unicode!(test_quickcheck_fu, FU);
+
+    // `Borrow<str>` requires `Hash` to agree with `str`, otherwise lookups by `&str` in hashed
+    // collections miss keys that are present.
+    macro_rules! test_hash_lookup {
+        ($test_name:ident, $ty:ty, $new:expr, $suffix:expr) => {
+            #[test]
+            pub fn $test_name() {
+                use std::collections::{HashMap, HashSet};
+
+                for i in 0..100 {
+                    let name = format!("key {i}{}", $suffix);
+                    let key: $ty = $new(name.as_str()).unwrap();
+                    let (mut h1, mut h2) = (DefaultHasher::new(), DefaultHasher::new());
+                    key.hash(&mut h1);
+                    name.as_str().hash(&mut h2);
+                    assert_eq!(h1.finish(), h2.finish());
+
+                    let mut map: HashMap<$ty, usize> = HashMap::new();
+                    map.insert(key.clone(), i);
+                    assert_eq!(map.get(name.as_str()), Some(&i));
+                    assert!(map.contains_key(&key));
+                    assert_eq!(map.remove(name.as_str()), Some(i));
+                    assert!(map.is_empty());
+
+                    let set: HashSet<$ty> = std::iter::once(key).collect();
+                    assert!(set.contains(name.as_str()));
+                    assert!(!set.contains("other"));
+                }
+            }
+        };
+    }
+
+    test_hash_lookup!(test_hash_lookup_va, VA, VA::from_ascii, "");
+    test_hash_lookup!(test_hash_lookup_fa, FA, FA::from_ascii, "");
+    test_hash_lookup!(test_hash_lookup_vu, VU, VU::from_str, " \u{e9}\u{20ac}");
+    test_hash_lookup!(test_hash_lookup_fu, FU, FU::from_str, " \u{e9}\u{20ac}");
 
     #[test]
     fn test_null_pointer_var_len_ascii() {
