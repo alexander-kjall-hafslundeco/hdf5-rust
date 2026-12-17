@@ -620,6 +620,33 @@ pub mod tests {
         assert_eq!(MajorErrorCode::File.to_string(), "File accessibility");
     }
 
+    /// HDF5 1.13.0 to 1.14.4 keeps the file and function name pointers given to `H5Epush2`
+    /// on the error stack instead of copying the strings.
+    #[test]
+    pub fn test_h5err_names_outlive_the_push() {
+        use crate::globals::{H5E_CALLBACK, H5E_PLIST};
+        use hdf5_sys::h5e::{H5E_DEFAULT, H5Eclear2};
+
+        let (line, err) = h5lock!({
+            H5Eclear2(H5E_DEFAULT);
+            h5err!("pushed by h5err", H5E_PLIST, H5E_CALLBACK);
+            let line = line!() - 1;
+            // reuse the heap blocks that temporary strings would have been freed to
+            for len in 1..256 {
+                drop(std::hint::black_box(vec![b'#'; len]));
+            }
+            (line, Error::query())
+        });
+        let stack = err.unwrap().stack().unwrap();
+        let frame = stack.top().unwrap();
+        assert_eq!(frame.desc(), "pushed by h5err");
+        assert_eq!(frame.file_name(), file!());
+        assert_eq!(frame.func(), module_path!());
+        assert_eq!(frame.line(), line as usize);
+        assert_eq!(frame.major_code(), MajorErrorCode::PropertyList);
+        h5lock!(H5Eclear2(H5E_DEFAULT));
+    }
+
     #[test]
     pub fn test_error_stack() {
         let stack = h5lock!({
