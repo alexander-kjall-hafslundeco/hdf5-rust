@@ -7,11 +7,14 @@ use std::str;
 use crate::internal_prelude::*;
 
 /// Convert a zero-terminated string (`const char *`) into a `String`.
+///
+/// The bytes often come from a file (names, comments, error messages quoting names), and
+/// HDF5 does not check them against any character set, so invalid UTF-8 sequences are
+/// replaced with `U+FFFD REPLACEMENT CHARACTER`.
 /// # Safety
-/// The memory pointed to by `string` must be valid for constructing a `CStr`
-/// containing valid UTF-8.
+/// The memory pointed to by `string` must be valid for constructing a `CStr`.
 pub unsafe fn string_from_cstr(string: *const c_char) -> String {
-    unsafe { String::from_utf8_unchecked(CStr::from_ptr(string).to_bytes().to_vec()) }
+    unsafe { CStr::from_ptr(string) }.to_string_lossy().into_owned()
 }
 
 /// Convert a `String` or a `&str` into a zero-terminated string (`const char *`).
@@ -67,8 +70,10 @@ pub unsafe fn h5_free_memory(mem: *mut c_void) {
 /// `func` must expect a pointer to a buffer and its size.
 /// If the pointer is null, `func` must return the length of the message.
 /// Otherwise, `func` must try to write a string into the buffer that is valid for constructing
-/// a `CStr` and contain valid UTF-8. It must succeed and return the length of the string if the
+/// a `CStr`. It must succeed and return the length of the string if the
 /// buffer is large enough, or return a negative value if it is too small.
+///
+/// Invalid UTF-8 sequences in the string are replaced with `U+FFFD REPLACEMENT CHARACTER`.
 #[doc(hidden)]
 pub unsafe fn get_h5_str<T, F>(func: F) -> Result<String>
 where
@@ -82,7 +87,8 @@ where
     } else {
         let mut buf = vec![0; len as usize];
         func(buf.as_mut_ptr(), len as _);
-        // SAFETY: buf contains a valid UTF-8 C string
+        // SAFETY: buf is zero-initialized and one byte longer than the string, so it holds a
+        // valid C string whatever `func` wrote
         Ok(string_from_cstr(buf.as_ptr()))
     }
 }
@@ -107,6 +113,38 @@ mod tests {
         let c_s2 = to_cstring(s2).unwrap();
         // SAFETY: c_s2 is a valid C string created from a String
         assert_eq!(s2, unsafe { string_from_cstr(c_s2.as_ptr()) });
+    }
+
+    #[test]
+    pub fn test_string_cstr_invalid_utf8() {
+        // truncated multi-byte sequence, invalid bytes, valid multi-byte sequence
+        let cases: [(&[u8], &str); 4] = [
+            (b"field\xf0\0", "field\u{fffd}"),
+            (b"RED\xff\xfe\0", "RED\u{fffd}\u{fffd}"),
+            (b"caf\xc3\xa9\0", "caf\u{e9}"),
+            (b"\0", ""),
+        ];
+        for (bytes, expected) in cases {
+            // SAFETY: bytes is zero-terminated
+            let s = unsafe { string_from_cstr(bytes.as_ptr().cast()) };
+            assert_eq!(s, expected);
+        }
+    }
+
+    #[test]
+    pub fn test_get_h5_str_invalid_utf8() {
+        let src = b"attr\xf0";
+        let s = unsafe {
+            get_h5_str(|buf, size| {
+                if !buf.is_null() {
+                    assert!(size > src.len());
+                    ptr::copy_nonoverlapping(src.as_ptr(), buf.cast::<u8>(), src.len());
+                }
+                src.len() as isize
+            })
+        }
+        .unwrap();
+        assert_eq!(s, "attr\u{fffd}");
     }
 
     #[test]
