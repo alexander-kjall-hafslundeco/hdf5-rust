@@ -1,9 +1,11 @@
 # Changelog
 
 ## hdf5 unreleased
+- **Breaking:** Added the variant `LinkType::UserDefined(i32)`, which carries the identifier of the link class. `Group::link_info` and the link iteration methods reported a link of a user-defined class as `LinkType::External`; they now report `LinkType::UserDefined(id)`, and `LinkType::External` only for external links. A `match` on `LinkType` without a wildcard arm no longer compiles: add an arm for `LinkType::UserDefined(_)`
 ## hdf5-derive unreleased
 ## hdf5-types unreleased
 ## hdf5-sys unreleased
+- **Breaking:** `H5L_type_t` is now the struct `H5L_type_t(pub c_int)` instead of an enum, because every value from 64 to 255 identifies a user-defined link class and libhdf5 returns such values; an enum made that undefined behaviour. The five named values are associated constants and constants of the `h5l` module, so `H5L_type_t::H5L_TYPE_HARD` and `h5l::H5L_TYPE_HARD` still compile, also as patterns. What no longer compiles: `value as c_int` (write `value.0`), `use hdf5_sys::h5l::H5L_type_t::*` (import the constants from `hdf5_sys::h5l`), and a `match` on `H5L_type_t` without a wildcard arm (add `_ =>`). A user-defined class is written `H5L_type_t(id)`. `Debug` prints `H5L_type_t(100)` for a value without a name
 ## hdf5-src unreleased
 
 ## hdf5 0.15.4

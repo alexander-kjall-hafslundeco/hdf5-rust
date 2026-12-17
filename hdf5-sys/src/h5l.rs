@@ -1,9 +1,6 @@
 //! Creating and manipulating links within an HDF5 group
-#[cfg(feature = "1.12.0")]
 use std::fmt;
 use std::mem;
-
-pub use self::H5L_type_t::*;
 
 #[cfg(feature = "1.12.0")]
 use crate::h5o::H5O_token_t;
@@ -15,14 +12,42 @@ pub const H5L_SAME_LOC: hid_t = 0;
 
 pub const H5L_LINK_CLASS_T_VERS: c_uint = 0;
 
-#[repr(C)]
-#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Debug)]
-pub enum H5L_type_t {
-    H5L_TYPE_ERROR = -1,
-    H5L_TYPE_HARD = 0,
-    H5L_TYPE_SOFT = 1,
-    H5L_TYPE_EXTERNAL = 64,
-    H5L_TYPE_MAX = 255,
+/// Link class identifier.
+///
+/// The C type is an enum that only names five values, but every value from
+/// `H5L_TYPE_UD_MIN` (64) to `H5L_TYPE_MAX` (255) identifies a user-defined link class,
+/// and libhdf5 returns the identifier stored in the file also when the class is not
+/// registered. The type is therefore an integer with named constants and not a Rust enum,
+/// for which an unnamed value would be undefined behaviour.
+#[repr(transparent)]
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct H5L_type_t(pub c_int);
+
+impl H5L_type_t {
+    pub const H5L_TYPE_ERROR: Self = Self(-1);
+    pub const H5L_TYPE_HARD: Self = Self(0);
+    pub const H5L_TYPE_SOFT: Self = Self(1);
+    pub const H5L_TYPE_EXTERNAL: Self = Self(64);
+    pub const H5L_TYPE_MAX: Self = Self(255);
+}
+
+pub const H5L_TYPE_ERROR: H5L_type_t = H5L_type_t::H5L_TYPE_ERROR;
+pub const H5L_TYPE_HARD: H5L_type_t = H5L_type_t::H5L_TYPE_HARD;
+pub const H5L_TYPE_SOFT: H5L_type_t = H5L_type_t::H5L_TYPE_SOFT;
+pub const H5L_TYPE_EXTERNAL: H5L_type_t = H5L_type_t::H5L_TYPE_EXTERNAL;
+pub const H5L_TYPE_MAX: H5L_type_t = H5L_type_t::H5L_TYPE_MAX;
+
+impl fmt::Debug for H5L_type_t {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match *self {
+            H5L_TYPE_ERROR => f.write_str("H5L_TYPE_ERROR"),
+            H5L_TYPE_HARD => f.write_str("H5L_TYPE_HARD"),
+            H5L_TYPE_SOFT => f.write_str("H5L_TYPE_SOFT"),
+            H5L_TYPE_EXTERNAL => f.write_str("H5L_TYPE_EXTERNAL"),
+            H5L_TYPE_MAX => f.write_str("H5L_TYPE_MAX"),
+            Self(value) => write!(f, "H5L_type_t({value})"),
+        }
+    }
 }
 
 pub const H5L_TYPE_BUILTIN_MAX: H5L_type_t = H5L_TYPE_SOFT;
@@ -97,10 +122,11 @@ impl fmt::Debug for H5L_info2_t {
             H5L_TYPE_HARD => {
                 debug_struct.field("token", unsafe { &self.u.token });
             }
-            H5L_TYPE_SOFT | H5L_TYPE_EXTERNAL | H5L_TYPE_MAX => {
+            H5L_TYPE_ERROR => {}
+            // soft, external and user-defined links
+            _ => {
                 debug_struct.field("val_size", unsafe { &self.u.val_size });
             }
-            H5L_TYPE_ERROR => {}
         }
         debug_struct.finish()
     }
@@ -404,4 +430,31 @@ unsafe extern "C" {
         op_data: *mut c_void, es_id: hid_t,
     ) -> herr_t;
 
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn link_type_has_the_layout_of_the_c_enum() {
+        assert_eq!(mem::size_of::<H5L_type_t>(), mem::size_of::<c_int>());
+        assert_eq!(mem::align_of::<H5L_type_t>(), mem::align_of::<c_int>());
+        assert_eq!(H5L_TYPE_ERROR.0, -1);
+        assert_eq!(H5L_TYPE_HARD.0, 0);
+        assert_eq!(H5L_TYPE_SOFT.0, 1);
+        assert_eq!(H5L_TYPE_EXTERNAL.0, 64);
+        assert_eq!(H5L_TYPE_MAX.0, 255);
+        assert_eq!(H5L_TYPE_UD_MIN, H5L_type_t::H5L_TYPE_EXTERNAL);
+    }
+
+    #[test]
+    fn user_defined_link_type_is_a_valid_value() {
+        let user_defined = H5L_type_t(100);
+        assert!(user_defined > H5L_TYPE_UD_MIN && user_defined < H5L_TYPE_MAX);
+        assert_ne!(user_defined, H5L_TYPE_EXTERNAL);
+        assert_eq!(format!("{user_defined:?}"), "H5L_type_t(100)");
+        assert_eq!(format!("{H5L_TYPE_EXTERNAL:?}"), "H5L_TYPE_EXTERNAL");
+        assert!(matches!(H5L_type_t(1), H5L_TYPE_SOFT));
+    }
 }

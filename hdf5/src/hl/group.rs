@@ -515,6 +515,13 @@ pub enum LinkType {
     Soft,
     /// A symbolic link to an object in a different file.
     External,
+    /// A link of a user-defined link class, with the identifier of the class.
+    ///
+    /// HDF5 assigns the identifiers 65 to 255 to such classes (64 is the external link).
+    /// The identifier is the one stored in the file; the class does not have to be
+    /// registered in this process. Any other identifier that HDF5 reports and that is not
+    /// one of the link types above ends up here as well.
+    UserDefined(i32),
 }
 
 impl From<H5L_type_t> for LinkType {
@@ -522,7 +529,8 @@ impl From<H5L_type_t> for LinkType {
         match link_type {
             H5L_type_t::H5L_TYPE_HARD => Self::Hard,
             H5L_type_t::H5L_TYPE_SOFT => Self::Soft,
-            _ => Self::External,
+            H5L_type_t::H5L_TYPE_EXTERNAL => Self::External,
+            H5L_type_t(class_id) => Self::UserDefined(class_id),
         }
     }
 }
@@ -1303,6 +1311,74 @@ pub mod tests {
             assert!(!group.link_exists("/"));
             #[cfg(feature = "1.10.0")]
             assert!(group.link_exists("/"));
+        })
+    }
+
+    /// libhdf5 reports the class identifier stored in the file for a user-defined link,
+    /// also when that class is not registered in the reading process.
+    #[test]
+    pub fn test_link_info_user_defined_link() {
+        use hdf5_sys::h5l::{
+            H5L_class_t, H5L_info_t, H5L_type_t, H5Lcreate_ud, H5Lget_info, H5Lregister,
+            H5Lunregister,
+        };
+
+        // Never called, the link is not traversed
+        extern "C" fn traverse(
+            _: *const c_char, _: hid_t, _: *const c_void, _: size_t, _: hid_t,
+        ) -> hid_t {
+            -1
+        }
+
+        with_tmp_file(|file| {
+            let link_type = H5L_type_t(100);
+            let class = H5L_class_t {
+                version: c_int::from(cfg!(feature = "1.12.0")),
+                id: link_type,
+                trav_func: Some(traverse),
+                ..H5L_class_t::default()
+            };
+            let mut info = H5L_info_t::default();
+            h5lock!({
+                h5call!(H5Lregister(&raw const class)).unwrap();
+                h5call!(H5Lcreate_ud(
+                    file.id(),
+                    c"user".as_ptr(),
+                    link_type,
+                    std::ptr::null(),
+                    0,
+                    H5P_DEFAULT,
+                    H5P_DEFAULT
+                ))
+                .unwrap();
+                h5call!(H5Lunregister(link_type)).unwrap();
+                h5call!(H5Lget_info(file.id(), c"user".as_ptr(), &raw mut info, H5P_DEFAULT))
+                    .unwrap();
+            });
+            assert_eq!(info.type_, link_type);
+            assert_ne!(info.type_, H5L_type_t::H5L_TYPE_EXTERNAL);
+            assert_eq!(format!("{:?}", info.type_), "H5L_type_t(100)");
+
+            file.create_group("hard").unwrap();
+            assert_eq!(file.link_info("hard").unwrap().link_type, LinkType::Hard);
+            assert_eq!(file.link_info("user").unwrap().link_type, LinkType::UserDefined(100));
+            file.link_external("missing.h5", "foo", "external").unwrap();
+            assert_eq!(file.link_info("external").unwrap().link_type, LinkType::External);
+            let mut visited = Vec::new();
+            file.iter_visit_default(|name, link| {
+                visited.push((name.to_owned(), link.link_type));
+                Ok(())
+            })
+            .unwrap();
+            visited.sort_by(|a, b| a.0.cmp(&b.0));
+            assert_eq!(
+                visited,
+                [
+                    ("external".to_owned(), LinkType::External),
+                    ("hard".to_owned(), LinkType::Hard),
+                    ("user".to_owned(), LinkType::UserDefined(100))
+                ]
+            );
         })
     }
 
