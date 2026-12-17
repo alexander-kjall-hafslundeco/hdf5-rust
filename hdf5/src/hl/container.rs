@@ -14,6 +14,17 @@ use crate::hl::plist::dataset_transfer::DatasetTransfer;
 use crate::hl::selection::RawSelection;
 use crate::internal_prelude::*;
 
+/// Allocates an empty vector with room for `len` elements.
+///
+/// The length of what is read comes from the file, which can declare far more elements than
+/// it stores, so failing to allocate is an error to return and not a reason to abort.
+fn try_with_capacity<T>(len: usize) -> Result<Vec<T>> {
+    let mut vec = Vec::new();
+    vec.try_reserve_exact(len)
+        .map_err(|err| format!("Cannot allocate memory for {len} elements: {err}"))?;
+    Ok(vec)
+}
+
 /// A type for reading data from a [`Container`].
 #[derive(Debug)]
 pub struct Reader<'a> {
@@ -130,7 +141,7 @@ impl<'a> Reader<'a> {
             self.read()
         } else {
             let mspace = Dataspace::try_new(&out_shape)?;
-            let mut buf = Vec::with_capacity(out_size);
+            let mut buf = try_with_capacity(out_size)?;
             self.read_into_buf(buf.as_mut_ptr(), Some(&fspace), Some(&mspace))?;
             unsafe {
                 buf.set_len(out_size);
@@ -158,7 +169,7 @@ impl<'a> Reader<'a> {
     /// Reads a dataset/attribute into a vector in memory order.
     pub fn read_raw<T: H5Type>(&self) -> Result<Vec<T>> {
         let size = self.obj.space()?.size();
-        let mut vec = Vec::with_capacity(size);
+        let mut vec = try_with_capacity(size)?;
         self.read_into_buf(vec.as_mut_ptr(), None, None).map(|()| {
             unsafe {
                 vec.set_len(size);
@@ -805,6 +816,38 @@ pub mod tests {
             let scalar = file.new_dataset::<i32>().shape(()).create("s").unwrap();
             scalar.write_scalar(&42i32).unwrap();
             assert_eq!(scalar.read_scalar::<i32>().unwrap(), 42);
+        })
+    }
+
+    /// A file can declare far more elements than it stores, or than can be allocated.
+    #[test]
+    pub fn test_read_allocation_failure() {
+        with_tmp_file(|file| {
+            // 2^62 bytes: more than any allocator hands out
+            let ds = file.new_dataset::<u64>().chunk(1024).shape(1_usize << 59).create("d");
+            let ds = ds.unwrap();
+            let msg = format!("Cannot allocate memory for {} elements: ", 1_usize << 59);
+            let err = ds.read_raw::<u64>().unwrap_err();
+            assert!(err.to_string().starts_with(&msg), "{err}");
+            assert_is_internal(&err);
+            let err = ds.read_1d::<u64>().unwrap_err();
+            assert!(err.to_string().starts_with(&msg), "{err}");
+            let err = ds.read_slice_1d::<u64, _>(..).unwrap_err();
+            assert!(err.to_string().starts_with(&msg), "{err}");
+            assert_is_internal(&err);
+
+            // 2^64 bytes: more than a Vec can hold
+            let ds = file.new_dataset::<u64>().chunk(1024).shape(1_usize << 61).create("e");
+            let ds = ds.unwrap();
+            let msg = format!("Cannot allocate memory for {} elements: ", 1_usize << 61);
+            let err = ds.read_raw::<u64>().unwrap_err();
+            assert!(err.to_string().starts_with(&msg), "{err}");
+            let err = ds.read_slice_1d::<u64, _>(..).unwrap_err();
+            assert!(err.to_string().starts_with(&msg), "{err}");
+
+            // what has no storage but can be allocated is read as fill values
+            let ds = file.new_dataset::<u64>().chunk(1024).shape(4096).create("f").unwrap();
+            assert_eq!(ds.read_raw::<u64>().unwrap(), vec![0; 4096]);
         })
     }
 
