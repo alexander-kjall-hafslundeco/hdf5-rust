@@ -41,6 +41,9 @@ enum EnumMembers<'a> {
 
 const BOOL_MEMBER_NAMES: &[&str] = &["FALSE", "TRUE"];
 
+/// How many levels of members and base types [`Datatype::to_descriptor`] descends into.
+const MAX_NESTING_DEPTH: usize = 64;
+
 impl EnumMembers<'_> {
     /// Checks the fixed bool names or scans the enum member slice.
     fn contains_name(&self, name: &str) -> bool {
@@ -493,9 +496,28 @@ impl Datatype {
     }
 
     /// Returns a type descriptor for the datatype.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the datatype has no descriptor, or if its members and base types
+    /// are nested more than 64 levels deep.
     pub fn to_descriptor(&self) -> Result<TypeDescriptor> {
+        self.to_descriptor_nested(0)
+    }
+
+    /// The descriptor of a datatype found `depth` levels down in another one.
+    ///
+    /// A datatype stored in a file can be nested thousands of levels deep. This function,
+    /// and whatever goes through the descriptor it returns afterwards (formatting, comparing,
+    /// dropping), uses stack for each level, so the depth is bounded here.
+    fn to_descriptor_nested(&self, depth: usize) -> Result<TypeDescriptor> {
         use hdf5_types::TypeDescriptor as TD;
 
+        ensure!(
+            depth <= MAX_NESTING_DEPTH,
+            "Datatype is nested more than {} levels deep",
+            MAX_NESTING_DEPTH
+        );
         h5lock!({
             let id = self.id();
             #[allow(clippy::unnecessary_cast)]
@@ -524,7 +546,7 @@ impl Datatype {
                         h5_free_memory(name.cast());
                     }
                     let base_dt = Self::from_id(H5Tget_super(id))?;
-                    let (size, signed) = match base_dt.to_descriptor()? {
+                    let (size, signed) = match base_dt.to_descriptor_nested(depth + 1)? {
                         TD::Integer(size) => Ok((size, true)),
                         TD::Unsigned(size) => Ok((size, false)),
                         _ => Err("Invalid base type for enum datatype"),
@@ -547,7 +569,7 @@ impl Datatype {
                         let ty = Self::from_id(h5try!(H5Tget_member_type(id, idx)))?;
                         fields.push(CompoundField {
                             name: string_from_cstr(name),
-                            ty: ty.to_descriptor()?,
+                            ty: ty.to_descriptor_nested(depth + 1)?,
                             offset: offset as _,
                             index: idx as _,
                         });
@@ -561,7 +583,8 @@ impl Datatype {
                     if ndims == 1 {
                         let mut len: hsize_t = 0;
                         h5try!(H5Tget_array_dims2(id, addr_of_mut!(len)));
-                        Ok(TD::FixedArray(Box::new(base_dt.to_descriptor()?), len as _))
+                        let base = base_dt.to_descriptor_nested(depth + 1)?;
+                        Ok(TD::FixedArray(Box::new(base), len as _))
                     } else {
                         Err("Multi-dimensional array datatypes are not supported".into())
                     }
@@ -579,7 +602,7 @@ impl Datatype {
                 }
                 H5T_class_t::H5T_VLEN => {
                     let base_dt = Self::from_id(H5Tget_super(id))?;
-                    Ok(TD::VarLenArray(Box::new(base_dt.to_descriptor()?)))
+                    Ok(TD::VarLenArray(Box::new(base_dt.to_descriptor_nested(depth + 1)?)))
                 }
                 H5T_class_t::H5T_REFERENCE => {
                     #[cfg(feature = "1.12.0")]
@@ -795,6 +818,66 @@ mod tests {
                     .all(|ct| ct.as_datatype().is_committed())
             );
         });
+    }
+
+    #[test]
+    fn test_to_descriptor_nesting_depth() {
+        // `depth` levels of the given kind around an integer
+        fn nested(kind: &str, depth: usize) -> Datatype {
+            let mut dtype = Datatype::from_type::<u8>().unwrap();
+            for _ in 0..depth {
+                dtype = h5lock!(Datatype::from_id(match kind {
+                    "vlen" => H5Tvlen_create(dtype.id()),
+                    "array" => H5Tarray_create2(dtype.id(), 1, [1].as_ptr()),
+                    _ => {
+                        let id = H5Tcreate(H5T_class_t::H5T_COMPOUND, dtype.size());
+                        assert!(H5Tinsert(id, c"a".as_ptr(), 0, dtype.id()) >= 0);
+                        id
+                    }
+                }))
+                .unwrap();
+            }
+            dtype
+        }
+
+        fn depth_of(mut desc: &TypeDescriptor) -> usize {
+            let mut depth = 0;
+            loop {
+                desc = match desc {
+                    TypeDescriptor::VarLenArray(base) | TypeDescriptor::FixedArray(base, _) => base,
+                    TypeDescriptor::Compound(compound) => &compound.fields[0].ty,
+                    _ => return depth,
+                };
+                depth += 1;
+            }
+        }
+
+        for kind in ["vlen", "array", "compound"] {
+            let dtype = nested(kind, MAX_NESTING_DEPTH);
+            let desc = dtype.to_descriptor().unwrap();
+            assert_eq!(depth_of(&desc), MAX_NESTING_DEPTH);
+            assert!(!format!("{dtype} {desc:?}").is_empty());
+
+            // deep enough to overflow the stack of a thread if followed all the way down
+            for depth in [MAX_NESTING_DEPTH + 1, 1000] {
+                let dtype = nested(kind, depth);
+                assert_eq!(
+                    dtype.to_descriptor().unwrap_err().to_string(),
+                    "Datatype is nested more than 64 levels deep"
+                );
+                assert!(dtype.to_string().starts_with("Invalid datatype: "));
+                let int = Datatype::from_type::<u64>().unwrap();
+                assert!(dtype.ensure_convertible(&int, Conversion::Soft).is_err());
+            }
+        }
+
+        // the base type of an enum is a level as well
+        let dtype = Datatype::from_type::<bool>().unwrap();
+        assert_eq!(
+            dtype.to_descriptor_nested(MAX_NESTING_DEPTH - 1).unwrap(),
+            bool::type_descriptor()
+        );
+        assert!(dtype.to_descriptor_nested(MAX_NESTING_DEPTH).is_err());
     }
 
     #[test]

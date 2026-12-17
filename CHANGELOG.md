@@ -1,6 +1,7 @@
 # Changelog
 
 ## hdf5 unreleased
+- **Breaking:** `Datatype::to_descriptor`, and with it reading datasets and attributes, returns an error for datatypes nested more than 64 levels deep instead of overflowing the stack
 ## hdf5-derive unreleased
 ## hdf5-types unreleased
 ## hdf5-sys unreleased
