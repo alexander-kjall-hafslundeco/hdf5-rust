@@ -114,7 +114,7 @@ pub mod tests {
         }
 
         fn decref(&self) {
-            self.0.decref()
+            self.0.decref().unwrap()
         }
     }
 

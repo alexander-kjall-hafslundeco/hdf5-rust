@@ -51,6 +51,11 @@ pub struct FreeSection {
 }
 
 /// HDF5 file object.
+///
+/// The file is closed when the last handle to it and to the objects in it is dropped.
+/// Closing writes cached data and metadata to the storage medium, and an error at that
+/// point can not be reported from a destructor: it is discarded. Call [`File::flush`] or
+/// [`File::close`] and check the result to find out whether everything was written.
 #[repr(transparent)]
 #[derive(Clone)]
 pub struct File(Handle);

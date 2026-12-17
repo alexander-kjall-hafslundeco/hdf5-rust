@@ -51,12 +51,16 @@ impl Handle {
     ///
     /// Note: This function should only be used if `incref` has been
     /// previously called.
-    pub fn decref(&self) {
+    ///
+    /// Releasing the last reference closes the object, which can fail (closing a file
+    /// writes cached data and metadata to storage). That failure is returned here.
+    pub fn decref(&self) -> Result<()> {
         h5lock!({
             if self.is_valid_id() {
-                H5Idec_ref(self.id);
+                h5call!(H5Idec_ref(self.id))?;
             }
-        });
+            Ok(())
+        })
     }
 
     /// Returns `true` if the object has a valid unlocked identifier (`false` for pre-defined
@@ -95,6 +99,8 @@ impl Clone for Handle {
 
 impl Drop for Handle {
     fn drop(&mut self) {
-        h5lock!(self.decref());
+        // A destructor has no way of returning the error. Callers that need to know
+        // whether a file reached the storage medium must use `File::flush` or `File::close`.
+        let _ = self.decref();
     }
 }
