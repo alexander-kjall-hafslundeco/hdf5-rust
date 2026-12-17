@@ -273,35 +273,14 @@ pub enum SliceOrIndex {
     Unlimited { start: Ix, step: Ix, block: Ix },
 }
 
+/// Two values are equal if they are of the same kind and describe the same blocks.
+///
+/// A `SliceTo` is compared through the number of blocks it contains, so it is equal
+/// to the `SliceCount` with the same `start`, `step`, `block` and that `count`, and
+/// to any other `SliceTo` selecting the same blocks (e.g. `0..5;2` and `0..6;2`).
 impl PartialEq for SliceOrIndex {
     fn eq(&self, other: &Self) -> bool {
-        use SliceOrIndex::{Index, SliceCount, SliceTo, Unlimited};
-        match (self, other) {
-            (Index(s), Index(o)) => s == o,
-            (
-                SliceTo { start: sstart, step: sstep, end: send, block: sblock },
-                SliceTo { start: ostart, step: ostep, end: oend, block: oblock },
-            ) => (sstart == ostart) & (sstep == ostep) & (send == oend) & (sblock == oblock),
-            (
-                SliceCount { start: sstart, step: sstep, count: scount, block: sblock },
-                SliceCount { start: ostart, step: ostep, count: ocount, block: oblock },
-            ) => (sstart == ostart) & (sstep == ostep) & (scount == ocount) & (sblock == oblock),
-            (
-                Unlimited { start: sstart, step: sstep, block: sblock },
-                Unlimited { start: ostart, step: ostep, block: oblock },
-            ) => (sstart == ostart) & (sstep == ostep) & (sblock == oblock),
-            (
-                SliceTo { start: sstart, step: sstep, end: _, block: sblock },
-                SliceCount { start: ostart, step: ostep, count: ocount, block: oblock },
-            ) => {
-                if (sstart != ostart) | (sstep != ostep) | (sblock != oblock) {
-                    return false;
-                }
-                self.count().unwrap() == *ocount
-            }
-            (SliceCount { .. }, SliceTo { .. }) => other == self,
-            _ => false,
-        }
+        self.eq_key() == other.eq_key()
     }
 }
 
@@ -343,15 +322,41 @@ impl SliceOrIndex {
     }
 
     /// Number of elements contained in the `SliceOrIndex`
+    ///
+    /// Returns `None` if the number is not defined: for unlimited slices, and for
+    /// `SliceTo` with a zero step or with a first block that does not fit in `Ix`.
     fn count(self) -> Option<usize> {
         use SliceOrIndex::{Index, SliceCount, SliceTo, Unlimited};
         match self {
             Index(_) => Some(1),
             SliceTo { start, step, end, block } => {
-                Some((start + block.saturating_sub(1)..end).step_by(step).count())
+                if step == 0 {
+                    return None;
+                }
+                // index of the last element of the first block
+                let first = start.checked_add(block.saturating_sub(1))?;
+                Some(if first < end { (end - first - 1) / step + 1 } else { 0 })
             }
             SliceCount { count, .. } => Some(count),
             Unlimited { .. } => None,
+        }
+    }
+
+    /// Canonical form used for comparisons; equality of the keys is what `==` means.
+    ///
+    /// Comparing through a key (instead of case by case) keeps `==` an equivalence
+    /// relation, as required by `Eq`, and it must never panic for any field values.
+    fn eq_key(self) -> (u8, Ix, Ix, Ix, Ix) {
+        use SliceOrIndex::{Index, SliceCount, SliceTo, Unlimited};
+        match self {
+            Index(index) => (0, index, 0, 0, 0),
+            SliceCount { start, step, count, block } => (1, start, step, count, block),
+            SliceTo { start, step, end, block } => match self.count() {
+                Some(count) => (1, start, step, count, block),
+                // no well-defined count (invalid slice): only equal to an identical `SliceTo`
+                None => (2, start, step, end, block),
+            },
+            Unlimited { start, step, block } => (3, start, step, 0, block),
         }
     }
 }
@@ -730,7 +735,9 @@ fn slice_info_to_raw(axis: usize, slice: &SliceOrIndex, dim: Ix) -> Result<RawSl
             ensure!(start <= dim, "Slice start {} {}", start, err_msg());
             ensure!(end <= dim, "Slice end {} {}", end, err_msg());
             ensure!(step > 0, "Stride {} {}", step, err_msg());
-            let count = slice.count().unwrap();
+            let Some(count) = slice.count() else {
+                fail!("Slice block {} {}", block, err_msg());
+            };
             (start, step, count, block)
         }
         SliceOrIndex::SliceCount { start, step, count, block } => {
@@ -1093,6 +1100,74 @@ mod test {
         assert_eq!(SliceTo { start: 0, step: 9, end: 10, block: 1 }.count(), Some(2));
         assert_eq!(SliceTo { start: 0, step: 9, end: 10, block: 2 }.count(), Some(1));
         assert_eq!(SliceTo { start: 1, step: 3, end: 6, block: 1 }.count(), Some(2));
+    }
+
+    #[test]
+    fn test_slice_or_index_eq() {
+        const MAX: Ix = Ix::MAX;
+
+        // same blocks, different descriptions
+        let a = SliceTo { start: 0, step: 2, end: 5, block: 1 };
+        let b = SliceCount { start: 0, step: 2, count: 3, block: 1 };
+        let c = SliceTo { start: 0, step: 2, end: 6, block: 1 };
+        assert_eq!(a, b);
+        assert_eq!(b, a);
+        assert_eq!(b, c);
+        assert_eq!(a, c);
+        assert_eq!(c, a);
+        assert_ne!(a, SliceTo { start: 0, step: 2, end: 7, block: 1 });
+        assert_ne!(a, SliceTo { start: 0, step: 2, end: 4, block: 1 });
+        assert_ne!(b, SliceCount { start: 0, step: 2, count: 2, block: 1 });
+        assert_ne!(a, SliceTo { start: 1, step: 2, end: 6, block: 1 });
+        assert_ne!(a, SliceTo { start: 0, step: 3, end: 7, block: 1 });
+        assert_ne!(a, SliceTo { start: 0, step: 2, end: 6, block: 2 });
+        let mut v = vec![b, a, c];
+        v.dedup();
+        assert_eq!(v.len(), 1);
+
+        // different kinds are never equal
+        assert_eq!(Index(1), Index(1));
+        assert_ne!(Index(1), Index(2));
+        assert_ne!(Index(0), SliceCount { start: 0, step: 1, count: 1, block: 1 });
+        assert_ne!(Index(0), SliceTo { start: 0, step: 1, end: 1, block: 1 });
+        let u = Unlimited { start: 0, step: 1, block: 1 };
+        assert_eq!(u, u);
+        assert_ne!(u, Unlimited { start: 0, step: 1, block: 2 });
+        assert_ne!(u, SliceTo { start: 0, step: 1, end: MAX, block: 1 });
+        assert_ne!(u, SliceCount { start: 0, step: 1, count: 0, block: 1 });
+
+        // a zero step must not panic, and such a `SliceTo` is only equal to itself
+        let z = SliceTo { start: 0, step: 0, end: 4, block: 1 };
+        assert_eq!(z.count(), None);
+        assert_eq!(z, z);
+        assert_ne!(z, SliceTo { start: 0, step: 0, end: 5, block: 1 });
+        for count in [0, 1, 4, MAX] {
+            let zc = SliceCount { start: 0, step: 0, count, block: 1 };
+            assert_ne!(z, zc);
+            assert_ne!(zc, z);
+            assert_eq!(zc, zc);
+        }
+        assert_ne!(Selection::from(z), SliceCount { start: 0, step: 0, count: 1, block: 1 }.into());
+
+        // neither must an overflowing first block
+        let o = SliceTo { start: MAX, step: 1, end: 4, block: 2 };
+        assert_eq!(o.count(), None);
+        assert_eq!(o, o);
+        assert_ne!(o, SliceCount { start: MAX, step: 1, count: 0, block: 2 });
+        assert_err!(
+            Hyperslab::from(SliceTo { start: 2, step: 1, end: 5, block: MAX }).into_raw([10]),
+            &format!("Slice block {MAX} out of bounds for axis 0 with size 10")
+        );
+
+        // comparing does not iterate over the slice
+        let big = SliceTo { start: 0, step: 1, end: MAX, block: 1 };
+        assert_eq!(big.count(), Some(MAX));
+        assert_eq!(big, big);
+        assert_eq!(big, SliceCount { start: 0, step: 1, count: MAX, block: 1 });
+        assert_eq!(SliceTo { start: 3, step: MAX, end: MAX, block: 1 }.count(), Some(1));
+        assert_eq!(SliceTo { start: 0, step: 3, end: MAX, block: 2 }.count(), Some(MAX / 3));
+        assert_eq!(SliceTo { start: 5, step: 1, end: 5, block: 1 }.count(), Some(0));
+        assert_eq!(SliceTo { start: 7, step: 1, end: 5, block: 1 }.count(), Some(0));
     }
 
     #[test]
