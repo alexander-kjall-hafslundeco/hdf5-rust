@@ -9,14 +9,29 @@ use crate::h5type::{CompoundType, EnumType, FloatSize, H5Type, IntSize, TypeDesc
 use crate::string::{VarLenAscii, VarLenUnicode};
 
 fn read_raw<T: Copy>(buf: &[u8]) -> T {
-    debug_assert_eq!(mem::size_of::<T>(), buf.len());
+    // This check guards the unsafe read below, so it must not be a `debug_assert`.
+    assert_eq!(mem::size_of::<T>(), buf.len(), "buffer length does not match the value size");
     unsafe { *(buf.as_ptr().cast::<T>()) }
 }
 
 fn write_raw<T: Copy>(out: &mut [u8], value: T) {
-    debug_assert_eq!(mem::size_of::<T>(), out.len());
+    // This check guards the unsafe write below, so it must not be a `debug_assert`.
+    assert_eq!(mem::size_of::<T>(), out.len(), "buffer length does not match the value size");
     unsafe {
         *(out.as_mut_ptr().cast()) = value;
+    }
+}
+
+/// Returns `true` if the in-memory representation of the type contains a pointer, i.e. if it
+/// is, or contains, a variable-length type.
+fn contains_pointers(tp: &TypeDescriptor) -> bool {
+    use TypeDescriptor::*;
+    match tp {
+        VarLenArray(_) | VarLenAscii | VarLenUnicode => true,
+        Compound(compound) => compound.fields.iter().any(|field| contains_pointers(&field.ty)),
+        FixedArray(tp, _) => contains_pointers(tp),
+        Integer(_) | Unsigned(_) | Float(_) | Boolean | Enum(_) | FixedAscii(_)
+        | FixedUnicode(_) | Reference(_) => false,
     }
 }
 
@@ -282,7 +297,19 @@ pub struct DynCompound<'a> {
 }
 
 impl<'a> DynCompound<'a> {
-    pub fn new(tp: &'a CompoundType, buf: &'a [u8]) -> Self {
+    /// Constructs a new `DynCompound` from a `CompoundType` and a byte slice.
+    ///
+    /// # Safety
+    ///
+    /// Every field of `tp` is read from `buf` as by [`DynValue::new`], so `buf` must satisfy
+    /// the safety requirements of [`DynValue::new`] for the type descriptor of each field at
+    /// the offset of that field.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the length of `buf` is not equal to the size of `tp`.
+    pub unsafe fn new(tp: &'a CompoundType, buf: &'a [u8]) -> Self {
+        assert_eq!(tp.size, buf.len(), "buffer length does not match the compound type size");
         Self { tp, buf }
     }
 
@@ -290,7 +317,13 @@ impl<'a> DynCompound<'a> {
         self.tp.fields.iter().map(move |field| {
             (
                 field.name.as_ref(),
-                DynValue::new(&field.ty, &self.buf[field.offset..(field.offset + field.ty.size())]),
+                // SAFETY: guaranteed by the caller of `DynCompound::new`
+                unsafe {
+                    DynValue::new(
+                        &field.ty,
+                        &self.buf[field.offset..(field.offset + field.ty.size())],
+                    )
+                },
             )
         })
     }
@@ -306,7 +339,7 @@ unsafe impl DynDrop for DynCompound<'_> {
 
 unsafe impl DynClone for DynCompound<'_> {
     fn dyn_clone(&mut self, out: &mut [u8]) {
-        debug_assert_eq!(out.len(), self.tp.size);
+        assert_eq!(out.len(), self.tp.size);
         for (i, (_, mut value)) in self.iter().enumerate() {
             let field = &self.tp.fields[i];
             value.dyn_clone(&mut out[field.offset..(field.offset + field.ty.size())]);
@@ -369,7 +402,29 @@ pub struct DynArray<'a> {
 }
 
 impl<'a> DynArray<'a> {
-    pub fn new(tp: &'a TypeDescriptor, buf: &'a [u8], len: Option<usize>) -> Self {
+    /// Constructs a new `DynArray` of elements of type `tp`.
+    ///
+    /// If `len` is `Some(n)`, `buf` holds the `n` elements of a fixed-size array. If `len` is
+    /// `None`, `buf` holds the `hvl_t` (length and pointer) of a variable-length array.
+    ///
+    /// # Safety
+    ///
+    /// - If `len` is `None`, the pointer stored in `buf` must either be null, or be valid for
+    ///   reads of `length * tp.size()` bytes for the lifetime `'a`, where `length` is the
+    ///   length stored in `buf`.
+    /// - Every element (stored in `buf`, or behind the pointer stored in `buf`) must satisfy
+    ///   the safety requirements of [`DynValue::new`] for the type descriptor `tp`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the length of `buf` is not equal to `n * tp.size()` (for `Some(n)`) or to the
+    /// size of `hvl_t` (for `None`).
+    pub unsafe fn new(tp: &'a TypeDescriptor, buf: &'a [u8], len: Option<usize>) -> Self {
+        let expected = match len {
+            Some(len) => len.checked_mul(tp.size()).expect("array size overflows usize"),
+            None => mem::size_of::<hvl_t>(),
+        };
+        assert_eq!(expected, buf.len(), "buffer length does not match the array size");
         Self { tp, buf, len }
     }
 
@@ -387,16 +442,26 @@ impl<'a> DynArray<'a> {
         }
     }
 
+    fn byte_len(&self) -> usize {
+        self.get_len().checked_mul(self.tp.size()).expect("array size overflows usize")
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = DynValue<'_>> {
-        let ptr = self.get_ptr();
-        let len = self.get_len();
         let size = self.tp.size();
-        let buf = if !ptr.is_null() && len != 0 {
-            unsafe { slice::from_raw_parts(ptr, len * size) }
-        } else {
-            [].as_ref()
+        let (buf, len) = match self.len {
+            // The elements are stored inline: never look beyond the borrowed buffer.
+            Some(len) => (&self.buf[..self.byte_len()], len),
+            None => {
+                let ptr = self.get_ptr();
+                if ptr.is_null() {
+                    ([].as_ref(), 0)
+                } else {
+                    (unsafe { slice::from_raw_parts(ptr, self.byte_len()) }, self.get_len())
+                }
+            }
         };
-        (0..len).map(move |i| DynValue::new(self.tp, &buf[(i * size)..((i + 1) * size)]))
+        // SAFETY: guaranteed by the caller of `DynArray::new`
+        (0..len).map(move |i| unsafe { DynValue::new(self.tp, &buf[(i * size)..((i + 1) * size)]) })
     }
 }
 
@@ -415,24 +480,26 @@ unsafe impl DynDrop for DynArray<'_> {
 
 unsafe impl DynClone for DynArray<'_> {
     fn dyn_clone(&mut self, out: &mut [u8]) {
-        let (len, ptr, size) = (self.get_len(), self.get_ptr(), self.tp.size());
+        let (ptr, size) = (self.get_ptr(), self.tp.size());
         let out = if self.len.is_none() {
-            debug_assert_eq!(out.len(), mem::size_of::<hvl_t>());
+            // This check guards the unsafe write below, so it must not be a `debug_assert`.
+            assert_eq!(out.len(), mem::size_of::<hvl_t>());
             if self.get_ptr().is_null() {
                 return;
             }
+            let nbytes = self.byte_len();
             unsafe {
-                let dst = crate::malloc(len * size).cast();
-                ptr::copy_nonoverlapping(ptr, dst, len * size);
+                let dst = crate::malloc(nbytes).cast();
+                ptr::copy_nonoverlapping(ptr, dst, nbytes);
                 // Alignment is always at least usize for pointers from `hdf5-c`
                 let outptr = out.as_mut_ptr().cast::<hvl_t>();
                 ptr::write(ptr::addr_of_mut!((*outptr).ptr), dst.cast());
-                slice::from_raw_parts_mut(dst, len * size)
+                slice::from_raw_parts_mut(dst, nbytes)
             }
         } else {
             out
         };
-        debug_assert_eq!(out.len(), len * size);
+        assert_eq!(out.len(), self.byte_len());
         for (i, mut value) in self.iter().enumerate() {
             value.dyn_clone(&mut out[(i * size)..((i + 1) * size)]);
         }
@@ -545,7 +612,21 @@ pub struct DynVarLenString<'a> {
 }
 
 impl<'a> DynVarLenString<'a> {
-    pub fn new(buf: &'a [u8], unicode: bool) -> Self {
+    /// Constructs a new `DynVarLenString` from a buffer holding a pointer to a C string.
+    ///
+    /// # Safety
+    ///
+    /// The pointer stored in `buf` must either be null, or point to a nul-terminated string
+    /// which is valid for reads up to and including the terminating nul byte, and which is
+    /// not modified, for the lifetime `'a`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `buf` is not exactly the size of a pointer.
+    pub unsafe fn new(buf: &'a [u8], unicode: bool) -> Self {
+        // `as_ascii()` / `as_unicode()` reinterpret the buffer as a pointer-sized struct,
+        // which is only in bounds if the buffer has exactly that size.
+        assert_eq!(buf.len(), mem::size_of::<*const u8>(), "buffer is not pointer-sized");
         Self { buf, unicode }
     }
 
@@ -584,7 +665,8 @@ unsafe impl DynDrop for DynVarLenString<'_> {
 
 unsafe impl DynClone for DynVarLenString<'_> {
     fn dyn_clone(&mut self, out: &mut [u8]) {
-        debug_assert_eq!(out.len(), mem::size_of::<usize>());
+        // This check guards the unsafe write below, so it must not be a `debug_assert`.
+        assert_eq!(out.len(), mem::size_of::<usize>());
         if !self.get_ptr().is_null() {
             unsafe {
                 let raw_len = self.raw_len();
@@ -695,23 +777,78 @@ pub enum DynValue<'a> {
 }
 
 impl<'a> DynValue<'a> {
-    /// Constructs a new `DynValue` from a `TypeDescriptor` and a byte slice.
-    pub fn new(tp: &'a TypeDescriptor, buf: &'a [u8]) -> Self {
+    /// Constructs a new `DynValue` from a `TypeDescriptor` and a byte slice, which holds
+    /// exactly one value of type `tp` in its in-memory representation.
+    ///
+    /// For type descriptors which do not contain any variable-length types, the safe
+    /// [`DynValue::try_new`] can be used instead.
+    ///
+    /// # Safety
+    ///
+    /// The in-memory representation of the variable-length types (`VarLenArray`, `VarLenAscii`
+    /// and `VarLenUnicode`) contains a pointer, which is followed when the value is
+    /// formatted, compared or iterated over. This also applies to variable-length types that
+    /// are nested in compounds or arrays, including the elements of variable-length arrays.
+    /// For the lifetime `'a`, the caller must guarantee that:
+    ///
+    /// - the pointer of every `VarLenAscii` and `VarLenUnicode` in `buf` is either null, or
+    ///   points to a nul-terminated string which is valid for reads up to and including the
+    ///   terminating nul byte;
+    /// - the pointer of every `VarLenArray` in `buf` is either null, or valid for reads of
+    ///   `length * size` bytes, where `length` is the length stored next to the pointer and
+    ///   `size` is the size of the element type, and each of these elements satisfies these
+    ///   requirements for the element type;
+    /// - the memory behind these pointers is not modified or freed.
+    ///
+    /// This holds for data which has been read by the HDF5 library and has not been reclaimed
+    /// yet, and for the bytes of a live value of a type whose `H5Type::type_descriptor()` is
+    /// `tp`. It does not hold for arbitrary bytes.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the length of `buf` is not equal to `tp.size()`.
+    pub unsafe fn new(tp: &'a TypeDescriptor, buf: &'a [u8]) -> Self {
+        assert_eq!(tp.size(), buf.len(), "buffer length does not match the type descriptor size");
+
+        // SAFETY: the requirements of the constructors below are a subset of the requirements
+        // of this function.
+        unsafe { Self::new_unchecked(tp, buf) }
+    }
+
+    /// Constructs a new `DynValue` from a `TypeDescriptor` and a byte slice, which holds
+    /// exactly one value of type `tp` in its in-memory representation.
+    ///
+    /// Returns `None` if the length of `buf` is not equal to `tp.size()`, or if `tp` contains
+    /// a variable-length type (`VarLenArray`, `VarLenAscii` or `VarLenUnicode`, also when
+    /// nested in compounds or arrays). The representation of these types contains pointers
+    /// which can not be validated, use the unsafe [`DynValue::new`] for them.
+    pub fn try_new(tp: &'a TypeDescriptor, buf: &'a [u8]) -> Option<Self> {
+        if tp.size() != buf.len() || contains_pointers(tp) {
+            return None;
+        }
+        // SAFETY: `buf` has the size of `tp`, and `tp` does not contain any type with a
+        // pointer in its representation, so there is nothing the caller has to guarantee.
+        Some(unsafe { Self::new_unchecked(tp, buf) })
+    }
+
+    /// # Safety
+    ///
+    /// See [`DynValue::new`]; in addition the length of `buf` must be equal to `tp.size()`.
+    unsafe fn new_unchecked(tp: &'a TypeDescriptor, buf: &'a [u8]) -> Self {
         use TypeDescriptor::*;
-        debug_assert_eq!(tp.size(), buf.len());
 
         match tp {
             Integer(size) | Unsigned(size) => DynInteger::read(buf, true, *size).into(),
             Float(size) => DynFloat::read(buf, *size).into(),
             Boolean => DynScalar::Boolean(read_raw(buf)).into(),
             Enum(tp) => DynEnum::new(tp, DynInteger::read(buf, tp.signed, tp.size)).into(),
-            Compound(tp) => DynCompound::new(tp, buf).into(),
-            FixedArray(tp, n) => DynArray::new(tp, buf, Some(*n)).into(),
-            VarLenArray(tp) => DynArray::new(tp, buf, None).into(),
+            Compound(tp) => unsafe { DynCompound::new(tp, buf) }.into(),
+            FixedArray(tp, n) => unsafe { DynArray::new(tp, buf, Some(*n)) }.into(),
+            VarLenArray(tp) => unsafe { DynArray::new(tp, buf, None) }.into(),
             FixedAscii(_) => DynFixedString::new(buf, false).into(),
             FixedUnicode(_) => DynFixedString::new(buf, true).into(),
-            VarLenAscii => DynVarLenString::new(buf, false).into(),
-            VarLenUnicode => DynVarLenString::new(buf, true).into(),
+            VarLenAscii => unsafe { DynVarLenString::new(buf, false) }.into(),
+            VarLenUnicode => unsafe { DynVarLenString::new(buf, true) }.into(),
             Reference(_x) => todo!(),
         }
     }
@@ -776,7 +913,10 @@ impl OwnedDynValue {
 
     /// Returns a borrowed version of the contained value.
     pub fn get(&self) -> DynValue<'_> {
-        DynValue::new(&self.tp, &self.buf)
+        // SAFETY: the buffer holds a value of type `self.tp` which is owned by `self`: it was
+        // either moved in by `OwnedDynValue::new()` (relying on the `H5Type` implementation),
+        // cloned from such a value, or guaranteed by the caller of `from_raw()`.
+        unsafe { DynValue::new(&self.tp, &self.buf) }
     }
 
     /// Returns the value's type descriptor.
@@ -789,6 +929,13 @@ impl OwnedDynValue {
         &self.buf
     }
 
+    /// # Safety
+    ///
+    /// `buf` must hold a value of type `tp` in its in-memory representation, and satisfy the
+    /// safety requirements of [`DynValue::new`] for as long as the returned value (or a
+    /// borrow of it) is alive. The returned value takes ownership of the variable-length
+    /// data referenced by `buf`, which must have been allocated by the HDF5 library (or with
+    /// the same allocator), as it is freed when the value is dropped.
     #[doc(hidden)]
     pub unsafe fn from_raw(tp: TypeDescriptor, buf: Box<[u8]>) -> Self {
         Self { tp, buf }
@@ -799,13 +946,14 @@ impl OwnedDynValue {
     /// # Errors
     ///
     /// If the type descriptors of `self` and `T` are not equal, this will fail and return a
-    /// `Result::Err` containing the original value.
+    /// `Result::Err` containing the original value. The same happens if the size of the
+    /// contained buffer is not equal to the size of `T`.
     pub fn cast<T: H5Type>(mut self) -> Result<T, Self> {
         use mem::MaybeUninit;
-        if self.tp != T::type_descriptor() {
+        // The length check guards the unsafe copy below, so it must not be a `debug_assert`.
+        if self.tp != T::type_descriptor() || self.buf.len() != mem::size_of::<T>() {
             return Err(self);
         }
-        debug_assert_eq!(self.tp.size(), self.buf.len());
         let mut out = MaybeUninit::<T>::uninit();
         unsafe {
             ptr::copy_nonoverlapping(
@@ -837,7 +985,12 @@ impl<T: H5Type> From<T> for OwnedDynValue {
 
 impl Drop for OwnedDynValue {
     fn drop(&mut self) {
-        self.get().dyn_drop();
+        // Never panic in the destructor: if the buffer does not match the type descriptor
+        // (which is only possible through misuse of `from_raw`), it can not be interpreted,
+        // so leak whatever it may own instead.
+        if self.tp.size() == self.buf.len() {
+            self.get().dyn_drop();
+        }
     }
 }
 
@@ -1073,6 +1226,144 @@ mod tests {
 
         assert_ne!(val1, val2);
         assert_ne!(val2, val1);
+    }
+
+    #[test]
+    #[should_panic(expected = "does not match")]
+    fn test_dyn_value_new_short_integer() {
+        let _ = unsafe { DynValue::new(&TD::Integer(IntSize::U8), &[0u8; 1]) };
+    }
+
+    #[test]
+    #[should_panic(expected = "does not match")]
+    fn test_dyn_value_new_short_fixed_array() {
+        let tp = TD::FixedArray(Box::new(TD::Unsigned(IntSize::U1)), 64);
+        let _ = format!("{:?}", unsafe { DynValue::new(&tp, &[0u8; 1]) });
+    }
+
+    #[test]
+    #[should_panic(expected = "does not match")]
+    fn test_dyn_array_short_fixed_array() {
+        let tp = TD::Unsigned(IntSize::U1);
+        let _ = format!("{:?}", unsafe { DynArray::new(&tp, &[0u8; 1], Some(64)) });
+    }
+
+    #[test]
+    #[should_panic(expected = "does not match")]
+    fn test_dyn_array_short_varlen_array() {
+        let tp = TD::Unsigned(IntSize::U1);
+        let _ = format!("{:?}", unsafe { DynArray::new(&tp, &[0u8; 8], None) });
+    }
+
+    #[test]
+    #[should_panic(expected = "does not match")]
+    fn test_dyn_value_new_short_varlen_string() {
+        let _ = unsafe { DynValue::new(&TD::VarLenAscii, &[0u8; 1]) };
+    }
+
+    #[test]
+    #[should_panic(expected = "not pointer-sized")]
+    fn test_dyn_varlen_string_short() {
+        let _ = unsafe { DynVarLenString::new(&[0u8; 1], true) };
+    }
+
+    #[test]
+    #[should_panic(expected = "does not match")]
+    fn test_dyn_compound_short() {
+        let TD::Compound(tp) = td_point() else { unreachable!() };
+        let _ = format!("{:?}", unsafe { DynCompound::new(&tp, &[0u8; 1]) });
+    }
+
+    #[test]
+    fn test_dyn_value_try_new() {
+        // plain data can be viewed without `unsafe`
+        let tp = TD::Integer(IntSize::U4);
+        let buf = 7i32.to_ne_bytes();
+        assert_eq!(format!("{}", DynValue::try_new(&tp, &buf).unwrap()), "7");
+        let tp = TD::FixedArray(Box::new(TD::Integer(IntSize::U2)), 2);
+        let buf = [1i16.to_ne_bytes(), 2i16.to_ne_bytes()].concat();
+        assert_eq!(format!("{}", DynValue::try_new(&tp, &buf).unwrap()), "[1, 2]");
+        let tp = TD::Compound(CompoundType {
+            fields: vec![
+                CompoundField::typed::<i8>("a", 0, 0),
+                CompoundField::new("s", TD::FixedAscii(3), 1, 1),
+            ],
+            size: 4,
+        });
+        assert_eq!(
+            format!("{}", DynValue::try_new(&tp, b"\x05abc").unwrap()),
+            "{a: 5, s: \"abc\"}"
+        );
+
+        // a buffer of the wrong size is rejected
+        assert!(DynValue::try_new(&TD::Integer(IntSize::U8), &[0u8; 1]).is_none());
+        assert!(DynValue::try_new(&TD::Integer(IntSize::U1), &[0u8; 2]).is_none());
+        assert!(DynValue::try_new(&TD::FixedAscii(3), &[0u8; 2]).is_none());
+
+        // types with pointers are rejected, even if the buffer has the right size and the
+        // pointers are null
+        let varlen = [
+            TD::VarLenAscii,
+            TD::VarLenUnicode,
+            TD::VarLenArray(Box::new(TD::Unsigned(IntSize::U1))),
+        ];
+        for inner in varlen {
+            let nested = [
+                inner.clone(),
+                TD::FixedArray(Box::new(inner.clone()), 2),
+                TD::FixedArray(Box::new(TD::FixedArray(Box::new(inner.clone()), 1)), 1),
+                TD::Compound(CompoundType {
+                    fields: vec![
+                        CompoundField::typed::<u64>("a", 0, 0),
+                        CompoundField::new("b", inner.clone(), 8, 1),
+                    ],
+                    size: 8 + inner.size(),
+                }),
+            ];
+            for tp in nested {
+                assert!(contains_pointers(&tp));
+                let buf = vec![0u8; tp.size()];
+                assert!(DynValue::try_new(&tp, &buf).is_none(), "{tp:?}");
+                // the unsafe constructor accepts them
+                let _ = format!("{:?}", unsafe { DynValue::new(&tp, &buf) });
+            }
+        }
+    }
+
+    #[test]
+    fn test_dyn_value_null_varlen() {
+        // a null pointer with a non-zero length must not be dereferenced
+        let mut buf = [0u8; size_of::<hvl_t>()];
+        buf[offset_of!(hvl_t, len)..][..size_of::<usize>()].copy_from_slice(&3usize.to_ne_bytes());
+        let tp = TD::VarLenArray(Box::new(TD::Integer(IntSize::U4)));
+        assert_eq!(format!("{:?}", unsafe { DynValue::new(&tp, &buf) }), "[]");
+        buf[offset_of!(hvl_t, len)..][..size_of::<usize>()]
+            .copy_from_slice(&usize::MAX.to_ne_bytes());
+        assert_eq!(format!("{:?}", unsafe { DynValue::new(&tp, &buf) }), "[]");
+    }
+
+    #[test]
+    fn test_owned_dyn_value_size_mismatch() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        // too long: must not be copied into a `u64`
+        let val =
+            unsafe { OwnedDynValue::from_raw(TD::Unsigned(IntSize::U8), Box::new([1u8; 64])) };
+        let val = val.cast::<u64>().unwrap_err();
+        // must not panic (or abort) when dropped
+        drop(val);
+
+        // too short: must not be written to (or read from) out of bounds
+        for tp in [
+            TD::Unsigned(IntSize::U8),
+            TD::VarLenUnicode,
+            TD::VarLenArray(Box::new(TD::Unsigned(IntSize::U1))),
+        ] {
+            let val = unsafe { OwnedDynValue::from_raw(tp, Box::new([0u8; 1])) };
+            assert!(catch_unwind(AssertUnwindSafe(|| val.clone())).is_err());
+            assert!(catch_unwind(AssertUnwindSafe(|| format!("{val:?}"))).is_err());
+            drop(val);
+        }
     }
 
     #[test]

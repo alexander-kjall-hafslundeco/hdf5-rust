@@ -3,6 +3,11 @@
 ## hdf5 unreleased
 ## hdf5-derive unreleased
 ## hdf5-types unreleased
+- **Breaking:** `DynValue::new`, `dyn_value::DynCompound::new`, `dyn_value::DynArray::new` and `dyn_value::DynVarLenString::new` are now `unsafe fn`, as they follow the pointers of variable-length types stored in the given buffer. Calls outside of an `unsafe` block no longer compile (`error[E0133]`). For type descriptors without `VarLenArray`, `VarLenAscii` or `VarLenUnicode` (also nested), write `DynValue::try_new(&tp, &buf)` instead, which returns `Option<DynValue>`; otherwise write `unsafe { DynValue::new(&tp, &buf) }` and uphold the documented safety requirements. `OwnedDynValue` is not affected
+- **Breaking:** `DynValue::new`, `DynCompound::new`, `DynArray::new` and `DynVarLenString::new` now panic in all build profiles if the length of the buffer does not match the size of the type (this was only checked in debug builds, release builds read out of bounds)
+- Added `DynValue::try_new`, a safe constructor for types without variable-length data, returning `None` if the buffer has the wrong size or the type contains variable-length data
+- `OwnedDynValue::cast` returns `Err` if the size of the contained buffer does not match the size of the requested type, and cloning or dropping such a value no longer writes or reads out of bounds
+- A variable-length array with a null pointer and a non-zero length is treated as empty by `DynValue`
 ## hdf5-sys unreleased
 ## hdf5-src unreleased
 
