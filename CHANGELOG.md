@@ -1,6 +1,7 @@
 # Changelog
 
 ## hdf5 unreleased
+- **Breaking:** A zfp rate that is not larger than 0 and at most 64 bits per value (which excludes NaN), and a zfp accuracy that is negative or not finite, are now rejected when the filter is applied, so creating a dataset with such parameters returns an error (it used to succeed and silently store wrong or uncompressed data)
 ## hdf5-derive unreleased
 ## hdf5-types unreleased
 ## hdf5-sys unreleased

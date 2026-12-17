@@ -658,6 +658,25 @@ impl Filter {
     unsafe fn apply_zfp(
         plist_id: hid_t, n_bytes: u8, chunk_dims: Vec<usize>, mode: ZfpMode,
     ) -> herr_t {
+        // zfp does not check its parameters: it converts the rate to a number of bits per block
+        // and takes the exponent of the tolerance, whatever their values.
+        match mode {
+            // A value has at most 64 bits.
+            ZfpMode::FixedRate(rate) if !(rate > 0.0 && rate <= 64.0) => {
+                h5err!(
+                    "ZFP rate must be larger than 0 and at most 64 bits per value",
+                    H5E_PLIST,
+                    H5E_CALLBACK
+                );
+                return -1;
+            }
+            ZfpMode::FixedAccuracy(accuracy) if !(accuracy >= 0.0 && accuracy.is_finite()) => {
+                h5err!("ZFP accuracy must be finite and not negative", H5E_PLIST, H5E_CALLBACK);
+                return -1;
+            }
+            _ => {}
+        }
+
         // get the chunk dimensiosn out of it. Could not reliably get the chunk_dims from plist_id
         // during testing so opted to just pass it in during the build
 
@@ -1086,8 +1105,7 @@ mod tests {
                 .with_data(&data)
                 .chunk((2, 5, 5, 1, 1))
                 .zfp_accuracy(0.125, vec![2, 5, 5, 1, 1], 4)
-                .create("zfp_precision_1d")
-                .unwrap_err();
+                .create("zfp_precision_1d");
 
             assert_err!(bad_result, "ZFP filter supports up to 4D data only");
         });
@@ -1218,5 +1236,44 @@ mod tests {
         });
 
         Ok(())
+    }
+
+    #[test]
+    #[cfg(feature = "zfp")]
+    fn test_zfp_invalid_parameters() {
+        let apply = |filter: Filter| {
+            let plist = DatasetCreate::try_new().unwrap();
+            filter.apply_to_plist(plist.id())
+        };
+
+        for rate in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0, -0.0, 0.0, 64.5, 1e12] {
+            assert_err!(apply(Filter::zfp_rate(rate, vec![1000], 4)), "ZFP rate must be");
+        }
+        for rate in [f64::MIN_POSITIVE, 0.5, 8.0, 32.0, 64.0] {
+            apply(Filter::zfp_rate(rate, vec![1000], 4)).unwrap();
+        }
+
+        for accuracy in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0, -f64::MIN_POSITIVE] {
+            assert_err!(
+                apply(Filter::zfp_accuracy(accuracy, vec![1000], 4)),
+                "ZFP accuracy must be"
+            );
+        }
+        for accuracy in [0.0, f64::MIN_POSITIVE, 1e-3, 1e300] {
+            apply(Filter::zfp_accuracy(accuracy, vec![1000], 4)).unwrap();
+        }
+
+        // through the dataset builder: no dataset that silently reads back as other data
+        with_tmp_file(|file| {
+            let data = ndarray::Array1::<f32>::linspace(0.0, 1.0, 1000);
+            let result = file
+                .new_dataset_builder()
+                .with_data(&data)
+                .chunk((1000,))
+                .zfp_rate(f64::NAN, vec![1000], 4)
+                .create("zfp_rate_nan");
+            assert_err!(result, "ZFP rate must be");
+            assert!(!file.link_exists("zfp_rate_nan"));
+        });
     }
 }
