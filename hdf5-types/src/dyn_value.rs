@@ -515,8 +515,9 @@ impl Eq for DynFixedString<'_> {}
 
 impl Debug for DynFixedString<'_> {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        let s = unsafe { std::str::from_utf8_unchecked(self.get_buf()) };
-        Debug::fmt(&s, f)
+        // The buffer holds arbitrary bytes (e.g. from a file), which are not necessarily
+        // valid UTF-8 (or ASCII), so invalid sequences are replaced by U+FFFD.
+        Debug::fmt(&String::from_utf8_lossy(self.get_buf()), f)
     }
 }
 
@@ -1073,6 +1074,24 @@ mod tests {
 
         assert_ne!(val1, val2);
         assert_ne!(val2, val1);
+    }
+
+    #[test]
+    fn test_dyn_fixed_string_invalid_utf8() {
+        let bytes = [b'a', 0xff, 0xfe, b'b', 0];
+        for tp in [TD::FixedUnicode(5), TD::FixedAscii(5)] {
+            let val = DynValue::new(&tp, &bytes);
+            assert_eq!(format!("{val}"), "\"a\u{fffd}\u{fffd}b\"");
+            assert_eq!(format!("{val:?}"), "\"a\u{fffd}\u{fffd}b\"");
+        }
+        // truncated multi-byte sequences at the end of the buffer
+        for lead in [0xc3, 0xe0, 0xf0] {
+            let bytes = [lead];
+            let val = DynValue::new(&TD::FixedUnicode(1), &bytes);
+            assert_eq!(format!("{val}"), "\"\u{fffd}\"");
+        }
+        let val = DynValue::new(&TD::FixedUnicode(5), b"\xe2\x88\x80\0\0");
+        assert_eq!(format!("{val}"), "\"∀\"");
     }
 
     #[test]
