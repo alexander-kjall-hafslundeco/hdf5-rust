@@ -3,16 +3,139 @@ use std::fmt::{self, Debug};
 use std::io;
 use std::mem;
 use std::ops::Deref;
+use std::ptr;
 
 use ndarray::{Array, Array1, Array2, ArrayD, ArrayView, ArrayView1};
 
 use hdf5_sys::h5a::{H5Aget_space, H5Aget_storage_size, H5Aget_type, H5Aread, H5Awrite};
 use hdf5_sys::h5d::{H5Dget_space, H5Dget_storage_size, H5Dget_type, H5Dread, H5Dwrite};
 use hdf5_sys::h5p::{H5Pcopy, H5Pcreate};
+use hdf5_sys::h5t::hvl_t;
+use hdf5_types::TypeDescriptor;
 
 use crate::hl::plist::dataset_transfer::DatasetTransfer;
 use crate::hl::selection::RawSelection;
 use crate::internal_prelude::*;
+
+/// A part of the values of a type that not every byte pattern is valid for.
+///
+/// HDF5 copies or converts what a file holds without regard to that: the byte of a `bool`
+/// can be anything in a file, and an enum value that is not a member of the enum is
+/// copied as it is or converted to 0xFF bytes.
+#[derive(Debug)]
+enum ValueCheck {
+    /// A `bool`, which is 0 or 1.
+    Bool { offset: usize },
+    /// An enum of `size` bytes, which is one of `values` (sorted).
+    Enum { offset: usize, size: usize, values: Vec<u64> },
+    /// `len` elements of `stride` bytes each.
+    Array { offset: usize, len: usize, stride: usize, checks: Vec<Self> },
+    /// A variable-length array of elements of `stride` bytes each.
+    VarLenArray { offset: usize, stride: usize, checks: Vec<Self> },
+}
+
+impl ValueCheck {
+    /// Collects the checks for a value of type `desc` at `offset`.
+    fn collect(desc: &TypeDescriptor, offset: usize, checks: &mut Vec<Self>) {
+        match desc {
+            TypeDescriptor::Boolean => checks.push(Self::Bool { offset }),
+            TypeDescriptor::Enum(enum_type) => {
+                let size = enum_type.size as usize;
+                // member values are sign-extended to 64 bits
+                let mask = u64::MAX >> (64 - 8 * size);
+                let mut values: Vec<_> = enum_type.members.iter().map(|m| m.value & mask).collect();
+                values.sort_unstable();
+                values.dedup();
+                checks.push(Self::Enum { offset, size, values });
+            }
+            TypeDescriptor::Compound(compound) => {
+                for field in &compound.fields {
+                    Self::collect(&field.ty, offset + field.offset, checks);
+                }
+            }
+            TypeDescriptor::FixedArray(base, len) => {
+                let mut inner = Vec::new();
+                Self::collect(base, 0, &mut inner);
+                if !inner.is_empty() {
+                    let (len, stride) = (*len, base.size());
+                    checks.push(Self::Array { offset, len, stride, checks: inner });
+                }
+            }
+            TypeDescriptor::VarLenArray(base) => {
+                let mut inner = Vec::new();
+                Self::collect(base, 0, &mut inner);
+                if !inner.is_empty() {
+                    checks.push(Self::VarLenArray { offset, stride: base.size(), checks: inner });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether every check has a valid value to replace an invalid one with.
+    fn can_replace(checks: &[Self]) -> bool {
+        checks.iter().all(|check| match check {
+            Self::Bool { .. } => true,
+            Self::Enum { values, .. } => !values.is_empty(),
+            Self::Array { checks, .. } | Self::VarLenArray { checks, .. } => {
+                Self::can_replace(checks)
+            }
+        })
+    }
+
+    /// Returns whether the value at `value` passes the checks, replacing what does not by a
+    /// valid value where there is one.
+    ///
+    /// # Safety
+    ///
+    /// `value` must point to initialised bytes of the type the checks were collected for, in
+    /// which the variable-length arrays are valid.
+    unsafe fn validate(checks: &[Self], value: *mut u8) -> bool {
+        let mut valid = true;
+        for check in checks {
+            match check {
+                Self::Bool { offset } => {
+                    let byte = unsafe { value.add(*offset) };
+                    if unsafe { *byte } > 1 {
+                        unsafe { *byte = 0 };
+                        valid = false;
+                    }
+                }
+                Self::Enum { offset, size, values } => {
+                    let bytes = unsafe { value.add(*offset) };
+                    let mut native = [0_u8; 8];
+                    let at = if cfg!(target_endian = "big") { 8 - size } else { 0 };
+                    unsafe { ptr::copy_nonoverlapping(bytes, native[at..].as_mut_ptr(), *size) };
+                    if values.binary_search(&u64::from_ne_bytes(native)).is_err() {
+                        if let Some(first) = values.first() {
+                            let native = first.to_ne_bytes();
+                            unsafe {
+                                ptr::copy_nonoverlapping(native[at..].as_ptr(), bytes, *size)
+                            };
+                        }
+                        valid = false;
+                    }
+                }
+                Self::Array { offset, len, stride, checks } => {
+                    for index in 0..*len {
+                        let element = unsafe { value.add(offset + index * stride) };
+                        valid &= unsafe { Self::validate(checks, element) };
+                    }
+                }
+                Self::VarLenArray { offset, stride, checks } => {
+                    let array = unsafe { value.add(*offset).cast::<hvl_t>().read_unaligned() };
+                    if !array.p.is_null() {
+                        for index in 0..array.len {
+                            let element = unsafe { array.p.cast::<u8>().add(index * stride) };
+                            valid &= unsafe { Self::validate(checks, element) };
+                        }
+                    }
+                }
+            }
+        }
+        valid
+    }
+}
 
 /// A type for reading data from a [`Container`].
 #[derive(Debug)]
@@ -54,8 +177,10 @@ impl<'a> Reader<'a> {
         self
     }
 
+    /// Reads `len` elements into `buf`, which are initialised and valid values of `T` if this
+    /// returns `Ok`, and must be taken to be uninitialised if it does not.
     fn read_into_buf<T: H5Type>(
-        &self, buf: *mut T, fspace: Option<&Dataspace>, mspace: Option<&Dataspace>,
+        &self, buf: *mut T, len: usize, fspace: Option<&Dataspace>, mspace: Option<&Dataspace>,
     ) -> Result<()> {
         let file_dtype = self.obj.dtype()?;
         let mem_dtype = Datatype::from_type::<T>()?;
@@ -79,6 +204,26 @@ impl<'a> Reader<'a> {
                 crate::hl::plist::set_vlen_manager_libc(xfer.id())?;
             }
             h5try!(H5Dread(obj_id, tp_id, mspace_id, fspace_id, xfer.id(), buf.cast()));
+        }
+
+        // HDF5 does not check that what it read are values of `T`
+        let mut checks = Vec::new();
+        ValueCheck::collect(&T::type_descriptor(), 0, &mut checks);
+        if !checks.is_empty() {
+            let mut invalid = None;
+            for index in 0..len {
+                // every element is gone through, so that all of them can be dropped below
+                if !unsafe { ValueCheck::validate(&checks, buf.add(index).cast()) } {
+                    invalid = invalid.or(Some(index));
+                }
+            }
+            if let Some(index) = invalid {
+                // the invalid values were replaced: what was read can be dropped as `T`
+                if ValueCheck::can_replace(&checks) {
+                    unsafe { ptr::drop_in_place(ptr::slice_from_raw_parts_mut(buf, len)) };
+                }
+                fail!("Element {} read is not a valid value of its bool or enum type", index);
+            }
         }
         Ok(())
     }
@@ -123,7 +268,7 @@ impl<'a> Reader<'a> {
                 let fspace = obj_space.select_raw(RawSelection::None)?;
                 let mspace = Dataspace::try_new(&out_shape)?.select_raw(RawSelection::None)?;
                 let mut buf: Vec<T> = Vec::new();
-                self.read_into_buf(buf.as_mut_ptr(), Some(&fspace), Some(&mspace))?;
+                self.read_into_buf(buf.as_mut_ptr(), 0, Some(&fspace), Some(&mspace))?;
             }
             Ok(unsafe { Array::from_shape_vec_unchecked(out_shape, vec![]).into_dimensionality()? })
         } else if obj_space.ndim() == 0 {
@@ -131,7 +276,7 @@ impl<'a> Reader<'a> {
         } else {
             let mspace = Dataspace::try_new(&out_shape)?;
             let mut buf = Vec::with_capacity(out_size);
-            self.read_into_buf(buf.as_mut_ptr(), Some(&fspace), Some(&mspace))?;
+            self.read_into_buf(buf.as_mut_ptr(), out_size, Some(&fspace), Some(&mspace))?;
             unsafe {
                 buf.set_len(out_size);
             };
@@ -159,7 +304,7 @@ impl<'a> Reader<'a> {
     pub fn read_raw<T: H5Type>(&self) -> Result<Vec<T>> {
         let size = self.obj.space()?.size();
         let mut vec = Vec::with_capacity(size);
-        self.read_into_buf(vec.as_mut_ptr(), None, None).map(|()| {
+        self.read_into_buf(vec.as_mut_ptr(), size, None, None).map(|()| {
             unsafe {
                 vec.set_len(size);
             };
@@ -178,7 +323,7 @@ impl<'a> Reader<'a> {
             fail!("Buffer size does not match with dataset");
         }
 
-        self.read_into_buf(buff.as_mut_ptr(), None, None)?;
+        self.read_into_buf(buff.as_mut_ptr(), obj_size, None, None)?;
         Ok(obj_size)
     }
 
@@ -228,7 +373,7 @@ impl<'a> Reader<'a> {
         let obj_ndim = self.obj.get_shape()?.ndim();
         ensure!(obj_ndim == 0, "ndim mismatch: expected scalar, got {}", obj_ndim);
         let mut val = mem::MaybeUninit::<T>::uninit();
-        self.read_into_buf(val.as_mut_ptr(), None, None).map(|()| unsafe { val.assume_init() })
+        self.read_into_buf(val.as_mut_ptr(), 1, None, None).map(|()| unsafe { val.assume_init() })
     }
 }
 

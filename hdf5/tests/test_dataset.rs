@@ -35,6 +35,10 @@ where
     let shape = arr.shape();
     let slice = gen_slice(rng, shape);
 
+    // A dataset is all zeroes before it is written, which an enum need not have a member for,
+    // so every element is given a value before the dataset is read back in full
+    ds.write(&ArrayD::from_elem(shape, default_value.clone()))?;
+
     // Take a random slice of the dataset, and convert it to a standard dense layout
     let sliced_array_view = arr.slice(slice.as_ref());
     let mut sliced_array_copy = ArrayD::from_elem(sliced_array_view.shape(), default_value.clone());
@@ -456,6 +460,128 @@ struct ShortEnumRecord {
 #[repr(C)]
 struct ExtendedEnumRecord {
     value: ExtendedEnum,
+}
+
+#[derive(hdf5::H5Type, Clone, Copy, Debug, PartialEq)]
+#[repr(i16)]
+enum SparseEnum {
+    Low = -2,
+    Mid = 7,
+    High = 300,
+}
+
+#[derive(hdf5::H5Type, Clone, Debug, PartialEq)]
+#[repr(C)]
+struct CheckedRecord {
+    name: VarLenUnicode,
+    flags: [bool; 2],
+    kinds: hdf5_types::VarLenArray<SparseEnum>,
+}
+
+/// Stores `data` as the elements of `ds` without any conversion.
+fn write_unconverted<T>(ds: &hdf5::Dataset, data: &[T]) {
+    use hdf5_sys::{h5d::H5Dwrite, h5p::H5P_DEFAULT, h5s::H5S_ALL};
+
+    let dtype = ds.dtype().unwrap();
+    assert_eq!(dtype.size() * ds.size(), std::mem::size_of_val(data));
+    let (id, type_id, buf) = (ds.id(), dtype.id(), data.as_ptr().cast());
+    assert!(hdf5::h5lock!(H5Dwrite(id, type_id, H5S_ALL, H5S_ALL, H5P_DEFAULT, buf)) >= 0);
+}
+
+#[test]
+fn test_read_rejects_invalid_bool_values() -> hdf5::Result<()> {
+    let file = new_in_memory_file()?;
+    let invalid = "Element 2 read is not a valid value of its bool or enum type";
+
+    let ds = file.new_dataset::<bool>().shape(4).create("bool")?;
+    write_unconverted(&ds, &[0_u8, 1, 2, 0x41]);
+    assert_eq!(ds.read_raw::<bool>().unwrap_err().to_string(), invalid);
+    assert_eq!(ds.read_1d::<bool>().unwrap_err().to_string(), invalid);
+    assert_eq!(ds.read_slice_1d::<bool, _>(..).unwrap_err().to_string(), invalid);
+    // counted from the start of what is read
+    assert_eq!(
+        ds.read_slice_1d::<bool, _>(1..).unwrap_err().to_string(),
+        invalid.replace('2', "1")
+    );
+    assert_eq!(ds.read_slice_1d::<bool, _>(..2)?.to_vec(), [false, true]);
+    let mut buf = [true; 4];
+    assert_eq!(ds.read_into_raw(&mut buf).unwrap_err().to_string(), invalid);
+    assert_eq!(ds.read_raw::<u8>()?, [0, 1, 2, 0x41]);
+
+    let ds = file.new_dataset::<bool>().create("scalar")?;
+    write_unconverted(&ds, &[2_u8]);
+    assert!(ds.read_scalar::<bool>().is_err());
+    write_unconverted(&ds, &[1_u8]);
+    assert!(ds.read_scalar::<bool>()?);
+
+    let attr = file.new_attr::<bool>().shape(2).create("attr")?;
+    attr.write_raw(&[true, false])?;
+    assert_eq!(attr.read_raw::<bool>()?, [true, false]);
+    Ok(())
+}
+
+#[test]
+fn test_read_rejects_invalid_enum_values() -> hdf5::Result<()> {
+    let file = new_in_memory_file()?;
+    let invalid = "Element 1 read is not a valid value of its bool or enum type";
+
+    // the same type in the file: values are copied as they are
+    let ds = file.new_dataset::<SparseEnum>().shape(4).create("copied")?;
+    write_unconverted(&ds, &[300_i16, 8, -2, 7]);
+    assert_eq!(ds.read_raw::<SparseEnum>().unwrap_err().to_string(), invalid);
+    write_unconverted(&ds, &[300_i16, -2, -2, 7]);
+    let values = ds.read_raw::<SparseEnum>()?;
+    assert_eq!(values, [SparseEnum::High, SparseEnum::Low, SparseEnum::Low, SparseEnum::Mid]);
+
+    // other values for the same names in the file: values that are no member there cannot
+    // be converted, which HDF5 marks by 0xFF bytes and no error
+    let ds = file.new_dataset::<ShortEnum>().shape(3).create("converted")?;
+    write_unconverted(&ds, &[2_u8, 9, 0]);
+    assert_eq!(ds.read_raw::<ExtendedEnum>().unwrap_err().to_string(), invalid);
+    write_unconverted(&ds, &[2_u8, 1, 0]);
+    assert_eq!(ds.read_raw::<ExtendedEnum>()?, [ExtendedEnum::C, ExtendedEnum::B, ExtendedEnum::A]);
+    Ok(())
+}
+
+#[test]
+fn test_read_rejects_invalid_nested_values() -> hdf5::Result<()> {
+    use hdf5_types::VarLenArray;
+
+    // the same layout, with the bools and enums as integers
+    #[derive(hdf5::H5Type, Clone, Debug, PartialEq)]
+    #[repr(C)]
+    struct Unchecked {
+        name: VarLenUnicode,
+        flags: [u8; 2],
+        kinds: VarLenArray<i16>,
+    }
+
+    fn records(flag: u8, kind: i16) -> Vec<Unchecked> {
+        let name: VarLenUnicode = "a name that is long enough to be allocated".parse().unwrap();
+        let first = Unchecked { name, flags: [0, 1], kinds: VarLenArray::from_slice(&[7, 300]) };
+        let kinds = VarLenArray::from_slice(&[-2, kind]);
+        let second = Unchecked { flags: [1, flag], kinds, ..first.clone() };
+        vec![first, second]
+    }
+
+    let file = new_in_memory_file()?;
+    let ds = file.new_dataset::<CheckedRecord>().shape(2).create("records")?;
+    let invalid = "Element 1 read is not a valid value of its bool or enum type";
+
+    // an invalid bool in an array, and an invalid enum value in a variable-length array
+    for (flag, kind) in [(2, 7), (1, 8)] {
+        write_unconverted(&ds, &records(flag, kind));
+        assert_eq!(ds.read_raw::<CheckedRecord>().unwrap_err().to_string(), invalid);
+        assert_eq!(ds.read_1d::<CheckedRecord>().unwrap_err().to_string(), invalid);
+        assert_eq!(ds.read_raw::<Unchecked>()?, records(flag, kind));
+    }
+
+    write_unconverted(&ds, &records(0, 300));
+    let read = ds.read_raw::<CheckedRecord>()?;
+    assert_eq!(read[1].flags, [true, false]);
+    assert_eq!(&*read[1].kinds, [SparseEnum::Low, SparseEnum::High]);
+    assert_eq!(read[0].name.as_str(), "a name that is long enough to be allocated");
+    Ok(())
 }
 
 #[test]

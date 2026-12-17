@@ -1,6 +1,7 @@
 # Changelog
 
 ## hdf5 unreleased
+- **Breaking:** Reading a `bool` or enum element whose stored value is not valid for the Rust type now returns an error instead of an invalid value (which was undefined behaviour), also inside compounds, arrays and variable-length arrays. This includes reading never-written (all-zero) elements as an enum that has no member with the value 0
 ## hdf5-derive unreleased
 ## hdf5-types unreleased
 ## hdf5-sys unreleased
