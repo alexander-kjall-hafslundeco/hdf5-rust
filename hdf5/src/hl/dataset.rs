@@ -462,10 +462,17 @@ fn compute_chunk_shape(dims: &SimpleExtents, minimum_elements: usize) -> Vec<Ix>
             // in dividing the chunk in two uneven parts,
             // we instead merge these into the same chunk
             // to prevent having small chunks
-            if 2 * wanted_size > maxdim + 1 { maxdim } else { std::cmp::min(wanted_size, maxdim) }
+            if wanted_size.saturating_mul(2) > maxdim.saturating_add(1) {
+                maxdim
+            } else {
+                std::cmp::min(wanted_size, maxdim)
+            }
         });
+        // A dimension of length zero that cannot grow still needs a chunk
+        // of positive length, and must not zero the product divided by above
+        *cs = std::cmp::max(*cs, 1);
 
-        product_cs *= *cs;
+        product_cs = product_cs.saturating_mul(*cs);
     }
     chunk_shape
 }
@@ -1293,6 +1300,40 @@ mod tests {
 
         let e = SimpleExtents::new(&[1, 1, 100]);
         assert_eq!(compute_chunk_shape(&e, 51), vec![1, 1, 100]);
+
+        // dimensions of length zero that cannot grow
+        let e = SimpleExtents::new(&[Extent::from(0..), Extent::from(0)]);
+        assert_eq!(compute_chunk_shape(&e, 16), vec![16, 1]);
+        let e = SimpleExtents::new(&[10, 0]);
+        assert_eq!(compute_chunk_shape(&e, 16), vec![10, 1]);
+        let e = SimpleExtents::new(&[0, 0, 0]);
+        assert_eq!(compute_chunk_shape(&e, 16), vec![1, 1, 1]);
+        let e = SimpleExtents::new(&[Extent::from(0), Extent::from(0..)]);
+        assert_eq!(compute_chunk_shape(&e, 16), vec![1, 16]);
+
+        let e = SimpleExtents::new(&[usize::MAX, usize::MAX]);
+        assert_eq!(compute_chunk_shape(&e, usize::MAX), vec![1, usize::MAX]);
+    }
+
+    #[test]
+    fn test_chunk_shape_of_zero_length_dimension() {
+        with_tmp_file(|file| {
+            let ds = file.new_dataset::<u8>().shape((0.., 0)).create("a").unwrap();
+            assert_eq!(ds.shape(), [0, 0]);
+            assert_eq!(ds.chunk().unwrap()[1], 1);
+
+            let ds = file.new_dataset::<u8>().shape((10.., 0)).create("b").unwrap();
+            assert_eq!(ds.shape(), [10, 0]);
+            ds.resize((20, 0)).unwrap();
+            assert_eq!(ds.shape(), [20, 0]);
+            assert!(ds.read_2d::<u8>().unwrap().is_empty());
+
+            let ds = file.new_dataset::<u8>().chunk_min_kb(16).shape((10, 0)).create("c");
+            assert_eq!(ds.unwrap().chunk(), Some(vec![10, 1]));
+
+            let ds = file.new_dataset::<u8>().shape((0.., 5)).create("d").unwrap();
+            assert_eq!(ds.chunk().unwrap()[1], 5);
+        })
     }
 
     #[test]
