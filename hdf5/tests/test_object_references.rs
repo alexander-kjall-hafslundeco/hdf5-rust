@@ -6,6 +6,7 @@ mod common;
 use common::util::new_in_memory_file;
 #[cfg(feature = "1.12.1")]
 use hdf5::ObjectReference2;
+use hdf5::types::OwnedDynValue;
 use hdf5::{H5Type, ObjectReference, ObjectReference1, ReferencedObject};
 use hdf5_metno as hdf5;
 
@@ -99,6 +100,43 @@ fn test_reference_in_attribute<R: ObjectReference>() {
             panic!("Expected a dataset reference");
         }
     }
+}
+
+fn test_reference_as_dyn_value<R: ObjectReference>() {
+    fn assert_group<R: ObjectReference>(file: &hdf5::File, reference: &R) {
+        match file.dereference(reference).unwrap() {
+            ReferencedObject::Group(g) => assert_eq!(g.name(), "/g1"),
+            _ => panic!("Expected a group reference"),
+        }
+    }
+
+    let file = new_in_memory_file().unwrap();
+    let _g1 = file.create_group("g1").unwrap();
+
+    // A reference can be stored in a dynamic value, which can be formatted, cloned and dropped.
+    let val = OwnedDynValue::new(file.reference::<R>("g1").unwrap());
+    assert!(!format!("{val:?}").is_empty());
+    let val2 = val.clone();
+    let val3 = val2.clone();
+    drop(val);
+    // The clones are independent references to the same object.
+    let ref2: R = val2.cast().ok().unwrap();
+    assert_group(&file, &ref2);
+    drop(ref2);
+    let ref3: R = val3.cast().ok().unwrap();
+    assert_group(&file, &ref3);
+    drop(ref3);
+
+    // The fill value of a dataset of references is a dynamic value of a reference.
+    let ds = file.new_dataset::<R>().shape(2).create("refs").unwrap();
+    let fill_value = ds.fill_value().unwrap().unwrap();
+    assert_eq!(fill_value.type_descriptor(), &R::type_descriptor());
+    assert_eq!(fill_value.clone(), fill_value);
+    drop(fill_value);
+
+    // The file is still usable after the references have been released.
+    let reference: R = file.reference("g1").unwrap();
+    assert_group(&file, &reference);
 }
 
 fn test_reference_errors_on_attribute<R: ObjectReference>() {
@@ -263,6 +301,11 @@ fn test_reference_in_attribute_object_reference1() {
 }
 
 #[test]
+fn test_reference_as_dyn_value_object_reference1() {
+    test_reference_as_dyn_value::<ObjectReference1>();
+}
+
+#[test]
 fn test_reference_errors_on_attribute_object_reference1() {
     test_reference_errors_on_attribute::<ObjectReference1>();
 }
@@ -293,6 +336,12 @@ fn test_dataset_references_with_object_reference2() {
 #[test]
 fn test_reference_in_attribute_object_reference2() {
     test_reference_in_attribute::<ObjectReference2>();
+}
+
+#[cfg(feature = "1.12.1")]
+#[test]
+fn test_reference_as_dyn_value_object_reference2() {
+    test_reference_as_dyn_value::<ObjectReference2>();
 }
 
 #[cfg(feature = "1.12.1")]

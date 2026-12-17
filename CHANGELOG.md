@@ -3,6 +3,7 @@
 ## hdf5 unreleased
 ## hdf5-derive unreleased
 ## hdf5-types unreleased
+- `DynValue` handles references (as an opaque array of their bytes) instead of panicking with `todo!()`. An `OwnedDynValue` holding a standard reference (`H5R_ref_t`) now releases it with `H5Rdestroy` when dropped and copies it with `H5Rcopy` when cloned
 ## hdf5-sys unreleased
 ## hdf5-src unreleased
 

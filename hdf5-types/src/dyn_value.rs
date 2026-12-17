@@ -6,7 +6,61 @@ use std::ptr;
 use std::slice;
 
 use crate::h5type::{CompoundType, EnumType, FloatSize, H5Type, IntSize, TypeDescriptor, hvl_t};
+use crate::references::Reference;
 use crate::string::{VarLenAscii, VarLenUnicode};
+
+/// The element type of the byte array which a reference is represented as.
+static REFERENCE_BYTE: TypeDescriptor = TypeDescriptor::Unsigned(IntSize::U1);
+
+/// Ownership of the resources held by standard references (`H5R_ref_t`).
+#[cfg(feature = "1.12.0")]
+mod std_reference {
+    use std::mem::{self, MaybeUninit};
+
+    use hdf5_sys::h5r::{H5R_ref_t, H5R_type_t, H5Rcopy, H5Rdestroy, H5Rget_type};
+
+    /// Reads a reference from a buffer, returning `None` if it does not own any resources.
+    unsafe fn read(buf: &[u8]) -> Option<H5R_ref_t> {
+        assert_eq!(buf.len(), mem::size_of::<H5R_ref_t>());
+        // A zeroed reference is a null reference (e.g. a default fill value)
+        if buf.iter().all(|&byte| byte == 0) {
+            return None;
+        }
+        let reference = unsafe { buf.as_ptr().cast::<H5R_ref_t>().read_unaligned() };
+        match unsafe { H5Rget_type(&reference) } {
+            H5R_type_t::H5R_OBJECT2 | H5R_type_t::H5R_DATASET_REGION2 | H5R_type_t::H5R_ATTR => {
+                Some(reference)
+            }
+            _ => None,
+        }
+    }
+
+    /// Releases the resources held by the reference stored in `buf`.
+    pub fn destroy(buf: &[u8]) {
+        let _guard = hdf5_sys::LOCK.lock();
+        unsafe {
+            if let Some(mut reference) = read(buf) {
+                H5Rdestroy(&mut reference);
+            }
+        }
+    }
+
+    /// Stores an independent copy of the reference in `buf` to `out`.
+    pub fn copy(buf: &[u8], out: &mut [u8]) {
+        assert_eq!(out.len(), mem::size_of::<H5R_ref_t>());
+        let _guard = hdf5_sys::LOCK.lock();
+        unsafe {
+            if let Some(reference) = read(buf) {
+                let mut copy = MaybeUninit::<H5R_ref_t>::zeroed();
+                let ret = H5Rcopy(&reference, copy.as_mut_ptr());
+                assert!(ret >= 0, "unable to copy reference");
+                out.as_mut_ptr().cast::<H5R_ref_t>().write_unaligned(copy.assume_init());
+            } else {
+                out.copy_from_slice(buf);
+            }
+        }
+    }
+}
 
 fn read_raw<T: Copy>(buf: &[u8]) -> T {
     debug_assert_eq!(mem::size_of::<T>(), buf.len());
@@ -366,11 +420,17 @@ pub struct DynArray<'a> {
     tp: &'a TypeDescriptor,
     buf: &'a [u8],
     len: Option<usize>,
+    // set if this is the byte array of a reference, see `DynValue::new()`
+    reference: Option<Reference>,
 }
 
 impl<'a> DynArray<'a> {
     pub fn new(tp: &'a TypeDescriptor, buf: &'a [u8], len: Option<usize>) -> Self {
-        Self { tp, buf, len }
+        Self { tp, buf, len, reference: None }
+    }
+
+    fn new_reference(reference: Reference, buf: &'a [u8]) -> Self {
+        Self { tp: &REFERENCE_BYTE, buf, len: Some(buf.len()), reference: Some(reference) }
     }
 
     fn get_ptr(&self) -> *const u8 {
@@ -402,6 +462,14 @@ impl<'a> DynArray<'a> {
 
 unsafe impl DynDrop for DynArray<'_> {
     fn dyn_drop(&mut self) {
+        // Object and region references are plain data, standard references own resources
+        #[cfg(feature = "1.12.0")]
+        if self.reference == Some(Reference::Std) {
+            std_reference::destroy(self.buf);
+        }
+        if self.reference.is_some() {
+            return;
+        }
         for mut value in self.iter() {
             value.dyn_drop();
         }
@@ -415,6 +483,11 @@ unsafe impl DynDrop for DynArray<'_> {
 
 unsafe impl DynClone for DynArray<'_> {
     fn dyn_clone(&mut self, out: &mut [u8]) {
+        // A bitwise copy of a standard reference would share the resources of the original
+        #[cfg(feature = "1.12.0")]
+        if self.reference == Some(Reference::Std) {
+            return std_reference::copy(self.buf, out);
+        }
         let (len, ptr, size) = (self.get_len(), self.get_ptr(), self.tp.size());
         let out = if self.len.is_none() {
             debug_assert_eq!(out.len(), mem::size_of::<hvl_t>());
@@ -696,6 +769,8 @@ pub enum DynValue<'a> {
 
 impl<'a> DynValue<'a> {
     /// Constructs a new `DynValue` from a `TypeDescriptor` and a byte slice.
+    ///
+    /// References are opaque, they are represented as an array of their bytes.
     pub fn new(tp: &'a TypeDescriptor, buf: &'a [u8]) -> Self {
         use TypeDescriptor::*;
         debug_assert_eq!(tp.size(), buf.len());
@@ -712,7 +787,7 @@ impl<'a> DynValue<'a> {
             FixedUnicode(_) => DynFixedString::new(buf, true).into(),
             VarLenAscii => DynVarLenString::new(buf, false).into(),
             VarLenUnicode => DynVarLenString::new(buf, true).into(),
-            Reference(_x) => todo!(),
+            Reference(reference) => DynArray::new_reference(*reference, buf).into(),
         }
     }
 }
@@ -1073,6 +1148,69 @@ mod tests {
 
         assert_ne!(val1, val2);
         assert_ne!(val2, val1);
+    }
+
+    #[test]
+    fn test_dyn_value_reference() {
+        use crate::references::Reference;
+
+        #[repr(C)]
+        struct Refs {
+            object: u64,
+            region: [u8; 12],
+            name: VarLenUnicode,
+        }
+
+        unsafe impl crate::h5type::H5Type for Refs {
+            fn type_descriptor() -> TypeDescriptor {
+                let object = TD::Reference(Reference::Object);
+                let region = TD::Reference(Reference::Region);
+                TD::Compound(CompoundType {
+                    fields: vec![
+                        CompoundField::new("object", object, offset_of!(Refs, object), 0),
+                        CompoundField::new("region", region, offset_of!(Refs, region), 1),
+                        CompoundField::new("name", TD::VarLenUnicode, offset_of!(Refs, name), 2),
+                    ],
+                    size: size_of::<Refs>(),
+                })
+            }
+        }
+
+        let bytes = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+        let val = DynValue::new(&TD::Reference(Reference::Object), &bytes[..8]);
+        assert_eq!(format!("{val}"), "[1, 2, 3, 4, 5, 6, 7, 8]");
+        let val = DynValue::new(&TD::Reference(Reference::Region), &bytes);
+        assert_eq!(format!("{val:?}"), "[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]");
+
+        let object = u64::from_ne_bytes([1, 2, 3, 4, 5, 6, 7, 8]);
+        let refs = || Refs { object, region: bytes, name: VarLenUnicode::from_str("ref").unwrap() };
+        // construct, compare, clone and drop without panicking
+        let val = OwnedDynValue::new(refs());
+        let val2 = val.clone();
+        assert_eq!(val, val2);
+        assert_eq!(
+            format!("{val}"),
+            "{object: [1, 2, 3, 4, 5, 6, 7, 8], \
+             region: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], name: \"ref\"}"
+        );
+        drop(val);
+        let refs = val2.cast::<Refs>().ok().unwrap();
+        assert_eq!((refs.object, refs.region, refs.name.as_str()), (object, bytes, "ref"));
+    }
+
+    #[cfg(feature = "1.12.0")]
+    #[test]
+    fn test_dyn_value_null_std_reference() {
+        use crate::references::Reference;
+
+        // a null reference (e.g. a default fill value) can be cloned and dropped
+        let tp = TD::Reference(Reference::Std);
+        let buf = vec![0u8; tp.size()].into_boxed_slice();
+        let val = unsafe { OwnedDynValue::from_raw(tp, buf) };
+        let val2 = val.clone();
+        assert_eq!(val, val2);
+        assert!(unsafe { val2.get_buf() }.iter().all(|&byte| byte == 0));
+        assert!(format!("{val}").starts_with("[0, 0, "));
     }
 
     #[test]
