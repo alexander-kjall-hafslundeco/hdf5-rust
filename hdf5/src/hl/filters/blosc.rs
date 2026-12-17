@@ -141,7 +141,10 @@ impl Default for BloscConfig {
 }
 
 fn parse_blosc_cdata(cd_nelmts: size_t, cd_values: *const c_uint) -> Option<BloscConfig> {
-    if cd_values.is_null() || cd_nelmts < 1 {
+    // cd_values come from the file: the four values written by `set_local_blosc` must be
+    // present, as slots 2 and 3 are read unconditionally below.
+    if cd_values.is_null() || cd_nelmts < 4 {
+        h5err!("Blosc filter requires at least 4 cd_values", H5E_PLIST, H5E_CALLBACK);
         return None;
     }
     let cdata = unsafe { slice::from_raw_parts(cd_values, cd_nelmts as _) };
@@ -251,5 +254,45 @@ unsafe fn filter_blosc_decompress(
         libc::free(outbuf);
         h5err!("Blosc decompression error", H5E_PLIST, H5E_CALLBACK);
         0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_blosc_filter_short_cd_values() {
+        register_blosc().unwrap();
+        // typesize 1, chunk of 4096 bytes, blosclz, level 5, shuffle
+        let cd_values: [c_uint; 7] = [BLOSC_FILTER_VERSION, BLOSC_VERSION_FORMAT, 1, 4096, 5, 1, 0];
+        let run = |flags: c_uint, cd_nelmts: usize, cd_values: *const c_uint| -> size_t {
+            h5lock!({
+                let mut buf_size: size_t = 4096;
+                let mut buf = libc::calloc(1, buf_size);
+                assert!(!buf.is_null());
+                let ret = filter_blosc(
+                    flags,
+                    cd_nelmts,
+                    cd_values,
+                    buf_size,
+                    addr_of_mut!(buf_size),
+                    addr_of_mut!(buf),
+                );
+                libc::free(buf);
+                ret
+            })
+        };
+        // a pipeline entry with fewer than 4 values must fail the filter, not panic
+        for flags in [0, H5Z_FLAG_REVERSE] {
+            assert_eq!(run(flags, 0, ptr::null()), 0);
+            for cd_nelmts in 0..4 {
+                assert_eq!(run(flags, cd_nelmts, cd_values.as_ptr()), 0);
+            }
+        }
+        // with all values present the zeroed chunk is compressed
+        for cd_nelmts in 4..=cd_values.len() {
+            assert_ne!(run(0, cd_nelmts, cd_values.as_ptr()), 0);
+        }
     }
 }
