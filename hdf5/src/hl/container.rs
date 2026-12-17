@@ -2,17 +2,75 @@ use std::convert::TryInto;
 use std::fmt::{self, Debug};
 use std::io;
 use std::mem;
-use std::ops::Deref;
+use std::ops::{Deref, Range};
+use std::ptr;
 
 use ndarray::{Array, Array1, Array2, ArrayD, ArrayView, ArrayView1};
 
 use hdf5_sys::h5a::{H5Aget_space, H5Aget_storage_size, H5Aget_type, H5Aread, H5Awrite};
 use hdf5_sys::h5d::{H5Dget_space, H5Dget_storage_size, H5Dget_type, H5Dread, H5Dwrite};
 use hdf5_sys::h5p::{H5Pcopy, H5Pcreate};
+use hdf5_types::TypeDescriptor;
 
 use crate::hl::plist::dataset_transfer::DatasetTransfer;
 use crate::hl::selection::RawSelection;
 use crate::internal_prelude::*;
+
+/// Returns the bytes of a value of type `desc` that hold data, as sorted ranges that neither
+/// touch nor overlap. The bytes between them are padding, as are those after the last one.
+pub(crate) fn data_ranges(desc: &TypeDescriptor) -> Vec<Range<usize>> {
+    fn collect(desc: &TypeDescriptor, offset: usize, ranges: &mut Vec<Range<usize>>) {
+        match desc {
+            TypeDescriptor::Compound(compound) => {
+                for field in &compound.fields {
+                    collect(&field.ty, offset + field.offset, ranges);
+                }
+            }
+            TypeDescriptor::FixedArray(base, len) => {
+                let stride = base.size();
+                let element = data_ranges(base);
+                if element == [0..stride] {
+                    ranges.push(offset..offset + len * stride);
+                } else {
+                    for index in 0..*len {
+                        let offset = offset + index * stride;
+                        ranges.extend(element.iter().map(|r| offset + r.start..offset + r.end));
+                    }
+                }
+            }
+            _ => ranges.push(offset..offset + desc.size()),
+        }
+    }
+
+    let mut ranges = Vec::new();
+    collect(desc, 0, &mut ranges);
+    ranges.sort_unstable_by_key(|range| range.start);
+    let mut merged: Vec<Range<usize>> = Vec::with_capacity(ranges.len());
+    for range in ranges.into_iter().filter(|range| !range.is_empty()) {
+        match merged.last_mut() {
+            Some(last) if range.start <= last.end => last.end = last.end.max(range.end),
+            _ => merged.push(range),
+        }
+    }
+    merged
+}
+
+/// Copies the bytes in `ranges` of each of `len` values of `size` bytes from `src` to `dst`.
+///
+/// # Safety
+///
+/// `src` must be valid for reads of the bytes in `ranges` of each value, `dst` for writes of
+/// them, and the ranges must lie within `size`.
+pub(crate) unsafe fn copy_data_ranges(
+    ranges: &[Range<usize>], src: *const u8, dst: *mut u8, size: usize, len: usize,
+) {
+    for index in 0..len {
+        for range in ranges {
+            let at = index * size + range.start;
+            unsafe { ptr::copy_nonoverlapping(src.add(at), dst.add(at), range.len()) };
+        }
+    }
+}
 
 /// A type for reading data from a [`Container`].
 #[derive(Debug)]
@@ -274,13 +332,41 @@ impl<'a> Writer<'a> {
         self
     }
 
+    /// Returns a copy of the `len` elements at `buf` in which the padding is zero, or `None`
+    /// if `T` has no padding.
+    ///
+    /// The padding of a value holds whatever was in its place in memory before. HDF5 takes
+    /// the elements as they are in memory, and stores them as such when the type in the file
+    /// has the layout of `T`, so the padding would end up in the file.
+    fn without_padding<T: H5Type>(
+        buf: *const T, len: usize,
+    ) -> Result<Option<Vec<mem::MaybeUninit<T>>>> {
+        let size = mem::size_of::<T>();
+        let ranges = data_ranges(&T::type_descriptor());
+        if len == 0 || ranges == [0..size] || ranges.last().is_some_and(|last| last.end > size) {
+            return Ok(None);
+        }
+        let mut copy: Vec<mem::MaybeUninit<T>> = Vec::new();
+        copy.try_reserve_exact(len)
+            .map_err(|err| format!("Cannot allocate memory to write {len} elements: {err}"))?;
+        unsafe {
+            ptr::write_bytes(copy.as_mut_ptr(), 0, len);
+            copy_data_ranges(&ranges, buf.cast(), copy.as_mut_ptr().cast(), size, len);
+            copy.set_len(len);
+        }
+        Ok(Some(copy))
+    }
+
+    /// Writes the `len` elements at `buf`.
     fn write_from_buf<T: H5Type>(
-        &self, buf: *const T, fspace: Option<&Dataspace>, mspace: Option<&Dataspace>,
+        &self, buf: *const T, len: usize, fspace: Option<&Dataspace>, mspace: Option<&Dataspace>,
     ) -> Result<()> {
         let file_dtype = self.obj.dtype()?;
         let mem_dtype = Datatype::from_type::<T>()?;
         mem_dtype.ensure_convertible(&file_dtype, self.conv)?;
         let (obj_id, tp_id) = (self.obj.id(), mem_dtype.id());
+        let copy = Self::without_padding(buf, len)?;
+        let buf: *const T = copy.as_ref().map_or(buf, |copy| copy.as_ptr().cast());
 
         if self.obj.is_attr() {
             h5try!(H5Awrite(obj_id, tp_id, buf.cast()));
@@ -340,7 +426,7 @@ impl<'a> Writer<'a> {
             if self.xfer.is_some() {
                 let fspace = obj_space.select_raw(RawSelection::None)?;
                 let mspace = Dataspace::try_new(view.shape())?.select_raw(RawSelection::None)?;
-                self.write_from_buf(view.as_ptr(), Some(&fspace), Some(&mspace))?;
+                self.write_from_buf(view.as_ptr(), 0, Some(&fspace), Some(&mspace))?;
             }
             Ok(())
         } else if obj_space.ndim() == 0 {
@@ -353,7 +439,7 @@ impl<'a> Writer<'a> {
                 "Input array is not in standard layout or non-contiguous"
             );
 
-            self.write_from_buf(view.as_ptr(), Some(&fspace), Some(&mspace))
+            self.write_from_buf(view.as_ptr(), view.len(), Some(&fspace), Some(&mspace))
         }
     }
 
@@ -379,7 +465,7 @@ impl<'a> Writer<'a> {
             fail!("shape mismatch when writing: memory = {:?}, destination = {:?}", src, dst);
         }
 
-        self.write_from_buf(view.as_ptr(), None, None)
+        self.write_from_buf(view.as_ptr(), view.len(), None, None)
     }
 
     /// Writes a 1-dimensional array view into a dataset/attribute in memory order.
@@ -403,14 +489,14 @@ impl<'a> Writer<'a> {
         if src != dst {
             fail!("length mismatch when writing: memory = {:?}, destination = {:?}", src, dst);
         }
-        self.write_from_buf(view.as_ptr(), None, None)
+        self.write_from_buf(view.as_ptr(), view.len(), None, None)
     }
 
     /// Writes a scalar dataset/attribute.
     pub fn write_scalar<T: H5Type>(&self, val: &T) -> Result<()> {
         let ndim = self.obj.get_shape()?.ndim();
         ensure!(ndim == 0, "ndim mismatch: expected scalar, got {}", ndim);
-        self.write_from_buf(val as *const _, None, None)
+        self.write_from_buf(val as *const _, 1, None, None)
     }
 }
 

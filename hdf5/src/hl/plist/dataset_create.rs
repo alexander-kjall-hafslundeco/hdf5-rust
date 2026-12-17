@@ -33,6 +33,7 @@ use hdf5_types::{OwnedDynValue, TypeDescriptor};
 use crate::dim::Dimension;
 
 use crate::globals::H5P_DATASET_CREATE;
+use crate::hl::container::{copy_data_ranges, data_ranges};
 use crate::hl::datatype::Datatype;
 #[cfg(feature = "blosc")]
 use crate::hl::filters::{Blosc, BloscShuffle};
@@ -689,7 +690,16 @@ impl DatasetCreateBuilder {
         }
         if let Some(ref v) = self.fill_value {
             let dtype = Datatype::from_descriptor(v.type_descriptor())?;
-            h5try!(H5Pset_fill_value(id, dtype.id(), v.get_buf().as_ptr().cast()));
+            // The padding of the value, which holds whatever was in its place in memory
+            // before, is not to be stored in the file with it
+            let (value, ranges) = (unsafe { v.get_buf() }, data_ranges(v.type_descriptor()));
+            let mut buf = vec![0_u8; value.len()];
+            ensure!(
+                ranges.last().is_none_or(|last| last.end <= buf.len()),
+                "Fill value is smaller than its type"
+            );
+            unsafe { copy_data_ranges(&ranges, value.as_ptr(), buf.as_mut_ptr(), buf.len(), 1) };
+            h5try!(H5Pset_fill_value(id, dtype.id(), buf.as_ptr().cast()));
         }
         if let Some(v) = self.layout {
             h5try!(H5Pset_layout(id, v.into()));

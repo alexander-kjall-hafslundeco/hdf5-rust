@@ -627,6 +627,137 @@ fn test_read_write_varlen_struct() -> hdf5::Result<()> {
     test_read_write::<VarLenStruct>()
 }
 
+#[derive(hdf5::H5Type, Clone, Copy, Debug, PartialEq)]
+#[repr(C)]
+struct PaddedInner {
+    x: u16,
+    y: u8,
+}
+
+/// 32 bytes, of which 15 are padding: after `a`, after `y` in each element of `c`, after `d`.
+#[derive(hdf5::H5Type, Clone, Copy, Debug, PartialEq)]
+#[repr(C)]
+struct Padded {
+    a: u8,
+    b: u64,
+    c: [PaddedInner; 2],
+    d: u16,
+}
+
+impl Padded {
+    const SIZE: usize = std::mem::size_of::<Self>();
+
+    fn new(seed: u8) -> Self {
+        let inner = PaddedInner { x: u16::from(seed) * 0x0101, y: seed + 1 };
+        Self { a: seed, b: u64::from(seed) * 0x0101_0101_0101_0101, c: [inner; 2], d: 0x0f0f }
+    }
+
+    /// The bytes of the value, with every byte of padding set to `padding`.
+    fn bytes(&self, padding: u8) -> [u8; Self::SIZE] {
+        use std::mem::offset_of;
+
+        let mut bytes = [padding; Self::SIZE];
+        bytes[offset_of!(Self, a)] = self.a;
+        bytes[offset_of!(Self, b)..][..8].copy_from_slice(&self.b.to_ne_bytes());
+        for (index, inner) in self.c.iter().enumerate() {
+            let at = offset_of!(Self, c) + index * std::mem::size_of::<PaddedInner>();
+            bytes[at + offset_of!(PaddedInner, x)..][..2].copy_from_slice(&inner.x.to_ne_bytes());
+            bytes[at + offset_of!(PaddedInner, y)] = inner.y;
+        }
+        bytes[offset_of!(Self, d)..][..2].copy_from_slice(&self.d.to_ne_bytes());
+        bytes
+    }
+
+    /// Values in memory whose padding is all `padding`.
+    fn with_padding(values: &[Self], padding: u8) -> Vec<Self> {
+        let mut vec = Vec::<Self>::with_capacity(values.len());
+        for (index, value) in values.iter().enumerate() {
+            let bytes = value.bytes(padding);
+            // copied as bytes: copying a `Padded` need not copy its padding
+            unsafe {
+                let dst = vec.as_mut_ptr().add(index).cast::<u8>();
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, Self::SIZE);
+            }
+        }
+        unsafe { vec.set_len(values.len()) };
+        vec
+    }
+}
+
+#[test]
+fn test_padding_is_not_written_to_file() -> hdf5::Result<()> {
+    use hdf5_types::OwnedDynValue;
+
+    const PADDING: u8 = 0xAA;
+    assert_eq!(Padded::SIZE, 32);
+    let values: Vec<_> = (1..=8).map(Padded::new).collect();
+    let data = Padded::with_padding(&values, PADDING);
+    assert_eq!(data, values);
+    let stored = |values: &[Padded]| values.iter().flat_map(|v| v.bytes(0)).collect::<Vec<u8>>();
+
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("padding.h5");
+    let mut offsets = Vec::new();
+    {
+        let file = hdf5::File::create(&path)?;
+
+        let ds = file.new_dataset::<Padded>().shape(8).create("write_raw")?;
+        ds.write_raw(&data)?;
+        assert_eq!(ds.read_raw::<Padded>()?, values);
+        offsets.push((ds.offset().unwrap() as usize, stored(&values)));
+
+        let ds = file.new_dataset::<Padded>().shape((2, 4)).create("write")?;
+        ds.write(ndarray::ArrayView2::from_shape((2, 4), &data).unwrap())?;
+        assert_eq!(ds.read_raw::<Padded>()?, values);
+        offsets.push((ds.offset().unwrap() as usize, stored(&values)));
+
+        let ds = file.new_dataset::<Padded>().shape(8).create("write_slice")?;
+        ds.write_slice(&data[..4], 2..6)?;
+        assert_eq!(ds.read_slice_1d::<Padded, _>(2..6)?.to_vec(), values[..4]);
+        offsets.push((ds.offset().unwrap() as usize + 2 * Padded::SIZE, stored(&values[..4])));
+
+        let ds = file.new_dataset::<Padded>().create("write_scalar")?;
+        ds.write_scalar(&data[4])?;
+        assert_eq!(ds.read_scalar::<Padded>()?, values[4]);
+        offsets.push((ds.offset().unwrap() as usize, stored(&values[4..5])));
+
+        let ds = file.new_dataset_builder().with_data(&data).create("with_data")?;
+        offsets.push((ds.offset().unwrap() as usize, stored(&values)));
+
+        // a file type without the padding: HDF5 converts the elements member by member
+        let ds = file.new_dataset::<Padded>().packed(true).shape(8).create("packed")?;
+        ds.write_raw(&data)?;
+        assert_eq!(ds.read_raw::<Padded>()?, values);
+
+        let attr = file.new_attr::<Padded>().shape(2).create("attr")?;
+        attr.write_raw(&data[5..7])?;
+        assert_eq!(attr.read_raw::<Padded>()?, values[5..7]);
+        let attr = file.new_attr::<Padded>().create("scalar_attr")?;
+        attr.write_scalar(&data[7])?;
+        assert_eq!(attr.read_scalar::<Padded>()?, values[7]);
+
+        // a fill value is stored in the file as well
+        let fill = Padded::new(9);
+        let bytes = Box::new(fill.bytes(PADDING));
+        let fill_value = unsafe { OwnedDynValue::from_raw(Padded::type_descriptor(), bytes) };
+        let ds = file.new_dataset::<Padded>().fill_value(fill_value).shape(3).create("filled")?;
+        assert_eq!(ds.read_raw::<Padded>()?, [fill; 3]);
+    }
+
+    let bytes = std::fs::read(&path).unwrap();
+    for (offset, expected) in offsets {
+        assert_eq!(bytes[offset..][..expected.len()], expected);
+    }
+    // attributes and the fill value are stored somewhere in the object headers
+    for value in &values[5..] {
+        assert!(bytes.windows(Padded::SIZE).any(|stored| stored == value.bytes(0)));
+    }
+    assert!(bytes.windows(Padded::SIZE).any(|stored| stored == Padded::new(9).bytes(0)));
+    // each element has runs of 6 and of 7 bytes of padding
+    assert!(!bytes.windows(4).any(|stored| stored == [PADDING; 4]));
+    Ok(())
+}
+
 #[test]
 fn test_create_on_databuilder() {
     let file = new_in_memory_file().unwrap();
