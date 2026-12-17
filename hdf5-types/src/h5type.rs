@@ -295,7 +295,9 @@ impl TypeDescriptor {
 /// This trait can be used with `#[derive]`.
 ///
 /// To `derive` on structs, they must be one of: `repr(C)`, `repr(packed)`, or `repr(transparent)`,
-/// and have at least one field, all of which must implement `H5Type`.
+/// and have at least one field, all of which must implement `H5Type`. With `repr(packed)` alone
+/// the compiler is free to reorder the fields in memory; use `repr(C, packed)` if the in-memory
+/// layout has to follow the declaration order.
 ///
 /// To `derive` on enums, they must have an explicit `repr` and at least one variant, all of which
 /// must be unit variants with explicit discriminants.

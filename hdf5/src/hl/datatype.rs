@@ -732,14 +732,17 @@ impl Datatype {
                     Ok(enum_id)
                 }
                 TD::Compound(ref compound_type) => {
-                    let compound_id = h5try!(H5Tcreate(H5T_class_t::H5T_COMPOUND, 1));
+                    // The type is created at its final size, so that the members can be
+                    // inserted in any order of offsets. The fields of a descriptor need not be
+                    // sorted by offset: the compiler may reorder the fields of a struct that
+                    // is `repr(packed)` without `repr(C)`, and so may the writer of a file.
+                    let compound_id =
+                        h5try!(H5Tcreate(H5T_class_t::H5T_COMPOUND, compound_type.size));
                     for field in &compound_type.fields {
                         let name = to_cstring(field.name.as_ref())?;
                         let field_dt = Self::from_descriptor(&field.ty)?;
-                        h5try!(H5Tset_size(compound_id, field.offset + field.ty.size()));
                         h5try!(H5Tinsert(compound_id, name.as_ptr(), field.offset, field_dt.id()));
                     }
-                    h5try!(H5Tset_size(compound_id, compound_type.size));
                     Ok(compound_id)
                 }
                 TD::FixedArray(ref ty, len) => {
@@ -794,6 +797,63 @@ mod tests {
                     .iter()
                     .all(|ct| ct.as_datatype().is_committed())
             );
+        });
+    }
+
+    #[test]
+    fn test_compound_fields_not_in_offset_order() {
+        use hdf5_types::{CompoundField, CompoundType, TypeDescriptor as TD};
+
+        // the layout rustc may pick for `#[repr(packed)] struct { a: u32, flag: bool, b: u16 }`
+        let td = TD::Compound(CompoundType {
+            fields: vec![
+                CompoundField::typed::<u32>("a", 1, 0),
+                CompoundField::typed::<bool>("flag", 0, 1),
+                CompoundField::typed::<u16>("b", 5, 2),
+            ],
+            size: 7,
+        });
+        let dtype = Datatype::from_descriptor(&td).unwrap();
+        assert_eq!(dtype.size(), 7);
+        assert_eq!(dtype.to_descriptor().unwrap(), td);
+
+        // members past the end of the type or overlapping each other are still rejected
+        let field = |name, offset, index| CompoundField::typed::<u32>(name, offset, index);
+        let too_small = CompoundType { fields: vec![field("a", 0, 0), field("b", 4, 1)], size: 7 };
+        assert!(Datatype::from_descriptor(&TD::Compound(too_small)).is_err());
+        let overlap = CompoundType { fields: vec![field("a", 2, 0), field("b", 0, 1)], size: 8 };
+        assert!(Datatype::from_descriptor(&TD::Compound(overlap)).is_err());
+        let empty = CompoundType { fields: vec![], size: 0 };
+        assert!(Datatype::from_descriptor(&TD::Compound(empty)).is_err());
+    }
+
+    #[test]
+    fn test_packed_struct_without_repr_c() {
+        // Without `repr(C)` the order of the fields in memory is up to the compiler; reads and
+        // writes must work whichever order it picked.
+        #[derive(H5Type, Clone, Copy, Debug, PartialEq)]
+        #[repr(packed)]
+        struct Packed {
+            a: u32,
+            flag: bool,
+            b: u16,
+        }
+
+        let value = Packed { a: 0x1122_3344, flag: true, b: 0x5566 };
+        assert_eq!(Datatype::from_type::<Packed>().unwrap().size(), 7);
+        with_tmp_file(|file| {
+            let ds = file.new_dataset::<Packed>().create("packed").unwrap();
+            ds.write_scalar(&value).unwrap();
+            assert_eq!(ds.read_scalar::<Packed>().unwrap(), value);
+            // the type in the file lists the fields in declaration order
+            let TypeDescriptor::Compound(file_type) = ds.dtype().unwrap().to_descriptor().unwrap()
+            else {
+                panic!("not a compound type");
+            };
+            let names: Vec<_> = file_type.fields.iter().map(|f| f.name.as_str()).collect();
+            assert_eq!(names, ["a", "flag", "b"]);
+            let offsets: Vec<_> = file_type.fields.iter().map(|f| f.offset).collect();
+            assert_eq!(offsets, [0, 4, 6]);
         });
     }
 
