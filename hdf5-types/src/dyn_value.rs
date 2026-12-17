@@ -20,6 +20,32 @@ fn write_raw<T: Copy>(out: &mut [u8], value: T) {
     }
 }
 
+/// Copies the bytes of a value of type `tp` from `src` to `dst`, except for the padding
+/// bytes of compound types, which are left untouched in `dst`.
+///
+/// # Safety
+///
+/// `src` must point to a value of type `tp` and be valid for reads of `dst.len()` bytes.
+unsafe fn copy_without_padding(tp: &TypeDescriptor, src: *const u8, dst: &mut [u8]) {
+    use TypeDescriptor::{Compound, FixedArray};
+    match tp {
+        Compound(compound) => {
+            for field in &compound.fields {
+                let dst = &mut dst[field.offset..][..field.ty.size()];
+                unsafe { copy_without_padding(&field.ty, src.add(field.offset), dst) };
+            }
+        }
+        FixedArray(tp, len) if matches!(**tp, Compound(_) | FixedArray(..)) && tp.size() != 0 => {
+            let size = tp.size();
+            for (i, dst) in dst.chunks_exact_mut(size).take(*len).enumerate() {
+                unsafe { copy_without_padding(tp, src.add(i * size), dst) };
+            }
+        }
+        // all other types do not have any padding
+        _ => unsafe { ptr::copy_nonoverlapping(src, dst.as_mut_ptr(), dst.len()) },
+    }
+}
+
 unsafe trait DynDrop {
     fn dyn_drop(&mut self) {}
 }
@@ -767,11 +793,13 @@ pub struct OwnedDynValue {
 impl OwnedDynValue {
     /// Constructs a new `OwnedDynValue` from the given value.
     pub fn new<T: H5Type>(value: T) -> Self {
-        let ptr = (&value as *const T).cast::<u8>();
-        let len = mem::size_of_val(&value);
-        let buf = unsafe { std::slice::from_raw_parts(ptr, len) };
+        let tp = T::type_descriptor();
+        // The padding bytes of `value` are uninitialized and must not be read as `u8`, so
+        // only the bytes which belong to a field are copied; the padding is zeroed instead.
+        let mut buf = vec![0u8; mem::size_of::<T>()].into_boxed_slice();
+        unsafe { copy_without_padding(&tp, ptr::addr_of!(value).cast::<u8>(), &mut buf) };
         mem::forget(value);
-        Self { tp: T::type_descriptor(), buf: buf.to_owned().into_boxed_slice() }
+        Self { tp, buf }
     }
 
     /// Returns a borrowed version of the contained value.
@@ -1073,6 +1101,87 @@ mod tests {
 
         assert_ne!(val1, val2);
         assert_ne!(val2, val1);
+    }
+
+    #[test]
+    fn test_owned_dyn_value_padding() {
+        use std::mem::MaybeUninit;
+
+        #[derive(Clone, Copy)]
+        #[repr(C)]
+        struct Inner {
+            a: u8,
+            // 3 bytes of padding
+            b: u32,
+            c: u16,
+            // 2 bytes of padding
+        }
+
+        #[derive(Clone, Copy)]
+        #[repr(C)]
+        struct Outer {
+            x: u8,
+            // 3 bytes of padding
+            inner: [[Inner; 2]; 1],
+            y: [u8; 3],
+            // 1 byte of padding
+        }
+
+        fn td_inner() -> TD {
+            TD::Compound(CompoundType {
+                fields: vec![
+                    CompoundField::typed::<u8>("a", offset_of!(Inner, a), 0),
+                    CompoundField::typed::<u32>("b", offset_of!(Inner, b), 1),
+                    CompoundField::typed::<u16>("c", offset_of!(Inner, c), 2),
+                ],
+                size: size_of::<Inner>(),
+            })
+        }
+
+        unsafe impl crate::h5type::H5Type for Outer {
+            fn type_descriptor() -> TypeDescriptor {
+                let inner = TD::FixedArray(Box::new(TD::FixedArray(Box::new(td_inner()), 2)), 1);
+                TD::Compound(CompoundType {
+                    fields: vec![
+                        CompoundField::typed::<u8>("x", offset_of!(Outer, x), 0),
+                        CompoundField::new("inner", inner, offset_of!(Outer, inner), 1),
+                        CompoundField::typed::<[u8; 3]>("y", offset_of!(Outer, y), 2),
+                    ],
+                    size: size_of::<Outer>(),
+                })
+            }
+        }
+
+        // a value whose padding bytes are (most likely) not zero
+        let mut value = MaybeUninit::<Outer>::uninit();
+        let value = unsafe {
+            value.as_mut_ptr().cast::<u8>().write_bytes(0xaa, size_of::<Outer>());
+            let ptr = value.as_mut_ptr();
+            ptr::addr_of_mut!((*ptr).x).write(1);
+            for i in 0..2 {
+                let inner = ptr::addr_of_mut!((*ptr).inner[0][i]);
+                ptr::addr_of_mut!((*inner).a).write(2);
+                ptr::addr_of_mut!((*inner).b).write(0x0303_0303);
+                ptr::addr_of_mut!((*inner).c).write(0x0404);
+            }
+            ptr::addr_of_mut!((*ptr).y).write([5; 3]);
+            value.assume_init()
+        };
+
+        let val = OwnedDynValue::new(value);
+        #[rustfmt::skip]
+        let expected = [
+            1, 0, 0, 0,
+            2, 0, 0, 0, 3, 3, 3, 3, 4, 4, 0, 0,
+            2, 0, 0, 0, 3, 3, 3, 3, 4, 4, 0, 0,
+            5, 5, 5, 0,
+        ];
+        assert_eq!(unsafe { val.get_buf() }, &expected);
+        let value = val.cast::<Outer>().ok().unwrap();
+        assert_eq!(
+            (value.x, value.inner[0][1].b, value.inner[0][0].c, value.y),
+            (1, 0x0303_0303, 0x0404, [5; 3])
+        );
     }
 
     #[test]
