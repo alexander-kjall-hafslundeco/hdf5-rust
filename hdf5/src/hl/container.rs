@@ -145,25 +145,33 @@ impl<'a> Reader<'a> {
     /// If the array has a fixed number of dimensions, it must match the dimensionality
     /// of the dataset/attribute.
     pub fn read<T: H5Type, D: ndarray::Dimension>(&self) -> Result<Array<T, D>> {
-        let shape = self.obj.get_shape()?;
-        if let Some(ndim) = D::NDIM {
-            let obj_ndim = shape.ndim();
-            ensure!(obj_ndim == ndim, "ndim mismatch: expected {}, got {}", ndim, obj_ndim);
-        }
-        let vec = self.read_raw()?;
-        let arr = ArrayD::from_shape_vec(shape, vec)?;
-        Ok(arr.into_dimensionality()?)
+        // locked, so that the shape is that of the data read below
+        h5lock!({
+            let shape = self.obj.get_shape()?;
+            if let Some(ndim) = D::NDIM {
+                let obj_ndim = shape.ndim();
+                ensure!(obj_ndim == ndim, "ndim mismatch: expected {}, got {}", ndim, obj_ndim);
+            }
+            let vec = self.read_raw()?;
+            let arr = ArrayD::from_shape_vec(shape, vec)?;
+            Ok(arr.into_dimensionality()?)
+        })
     }
 
     /// Reads a dataset/attribute into a vector in memory order.
     pub fn read_raw<T: H5Type>(&self) -> Result<Vec<T>> {
-        let size = self.obj.space()?.size();
-        let mut vec = Vec::with_capacity(size);
-        self.read_into_buf(vec.as_mut_ptr(), None, None).map(|()| {
-            unsafe {
-                vec.set_len(size);
-            };
-            vec
+        // The buffer is sized by the extent of the dataset, which another thread can change
+        // by resizing it. The lock is therefore held until the data is read, and the read is
+        // given the extent the buffer was sized by: H5S_ALL would be whatever extent the
+        // dataset has when HDF5 reads it.
+        h5lock!({
+            let space = self.obj.space()?;
+            let size = space.size();
+            let mut vec = Vec::with_capacity(size);
+            let extent = space.is_simple().then_some(&space);
+            self.read_into_buf(vec.as_mut_ptr(), extent, extent)?;
+            vec.set_len(size);
+            Ok(vec)
         })
     }
 
@@ -172,14 +180,19 @@ impl<'a> Reader<'a> {
     where
         T: H5Type + Copy,
     {
-        let obj_size = self.obj.space()?.size();
+        // locked and read by the extent the buffer was checked against, as in `read_raw`
+        h5lock!({
+            let space = self.obj.space()?;
+            let obj_size = space.size();
 
-        if buff.len() < obj_size {
-            fail!("Buffer size does not match with dataset");
-        }
+            if buff.len() < obj_size {
+                fail!("Buffer size does not match with dataset");
+            }
 
-        self.read_into_buf(buff.as_mut_ptr(), None, None)?;
-        Ok(obj_size)
+            let extent = space.is_simple().then_some(&space);
+            self.read_into_buf(buff.as_mut_ptr(), extent, extent)?;
+            Ok(obj_size)
+        })
     }
 
     /// Reads a dataset/attribute into a 1-dimensional array.
@@ -373,13 +386,19 @@ impl<'a> Writer<'a> {
             "input array is not in standard layout or is not contiguous"
         );
 
-        let src = view.shape();
-        let dst = &*self.obj.get_shape()?;
-        if src != dst {
-            fail!("shape mismatch when writing: memory = {:?}, destination = {:?}", src, dst);
-        }
+        // locked and written by the extent the array was checked against: a dataset resized
+        // by another thread in between would have HDF5 read past the end of the array
+        h5lock!({
+            let space = self.obj.space()?;
+            let src = view.shape();
+            let dst = &*space.shape();
+            if src != dst {
+                fail!("shape mismatch when writing: memory = {:?}, destination = {:?}", src, dst);
+            }
 
-        self.write_from_buf(view.as_ptr(), None, None)
+            let extent = space.is_simple().then_some(&space);
+            self.write_from_buf(view.as_ptr(), extent, extent)
+        })
     }
 
     /// Writes a 1-dimensional array view into a dataset/attribute in memory order.
@@ -398,12 +417,17 @@ impl<'a> Writer<'a> {
             "input array is not in standard layout or is not contiguous"
         );
 
-        let src = view.len();
-        let dst = self.obj.get_shape()?.size();
-        if src != dst {
-            fail!("length mismatch when writing: memory = {:?}, destination = {:?}", src, dst);
-        }
-        self.write_from_buf(view.as_ptr(), None, None)
+        // locked and written by the extent the array was checked against, as in `write`
+        h5lock!({
+            let space = self.obj.space()?;
+            let src = view.len();
+            let dst = space.shape().size();
+            if src != dst {
+                fail!("length mismatch when writing: memory = {:?}, destination = {:?}", src, dst);
+            }
+            let extent = space.is_simple().then_some(&space);
+            self.write_from_buf(view.as_ptr(), extent, extent)
+        })
     }
 
     /// Writes a scalar dataset/attribute.
@@ -805,6 +829,52 @@ pub mod tests {
             let scalar = file.new_dataset::<i32>().shape(()).create("s").unwrap();
             scalar.write_scalar(&42i32).unwrap();
             assert_eq!(scalar.read_scalar::<i32>().unwrap(), 42);
+        })
+    }
+
+    /// A dataset resized by one thread while another one reads or writes all of it: what is
+    /// read is all of the dataset as it was before or after the resize.
+    #[test]
+    pub fn test_read_write_all_while_resizing() {
+        use std::sync::Barrier;
+
+        const SMALL: usize = 64;
+        const LARGE: usize = 4096;
+
+        with_tmp_file(|file| {
+            let ds = file.new_dataset::<u8>().chunk(SMALL).shape(SMALL..).fill_value(2_u8);
+            let ds = ds.create("d").unwrap();
+            for round in 0..200 {
+                // growing in even rounds, shrinking in odd ones
+                let (from, to) = if round % 2 == 0 { (SMALL, LARGE) } else { (LARGE, SMALL) };
+                ds.resize(from).unwrap();
+                ds.write_raw(&vec![1_u8; from]).unwrap();
+
+                let barrier = Barrier::new(2);
+                let (vec, arr, mut buf, written) = std::thread::scope(|scope| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        for _ in 0..(round * 7) % 300 {
+                            std::hint::spin_loop();
+                        }
+                        ds.resize(to).unwrap();
+                    });
+                    barrier.wait();
+                    let vec = ds.read_raw::<u8>().unwrap();
+                    let arr = ds.read_1d::<u8>().unwrap();
+                    let mut buf = vec![3_u8; LARGE];
+                    let len = ds.read_into_raw(&mut buf).unwrap();
+                    buf.truncate(len);
+                    // fails if the dataset is resized first, and must not read past the array
+                    let written = ds.write_raw(&vec![1_u8; from]).is_ok();
+                    (vec, arr, buf, written)
+                });
+                buf.extend(arr);
+                buf.extend(vec);
+                assert!(buf.len() % SMALL == 0 && buf.len() <= 3 * LARGE);
+                assert!(buf.iter().all(|&byte| byte == 1 || byte == 2), "round {round}: {buf:?}");
+                assert!(written || ds.size() == to);
+            }
         })
     }
 
