@@ -1228,6 +1228,36 @@ fn test_resize_non_resizable_dataset() {
 }
 
 #[test]
+fn test_resize_rank_must_match_dataset_rank() {
+    let file = new_in_memory_file().unwrap();
+    let ds = file.new_dataset::<i32>().shape((1.., 3..)).chunk((4, 3)).create("d").unwrap();
+    // HDF5 reads one length per dimension of the dataset, however many it is given
+    let too_few = "Cannot resize a dataset of 2 dimensions to a shape of 1";
+    let err = ds.resize(5).unwrap_err();
+    assert_eq!(err.to_string(), too_few);
+    assert!(err.stack().is_none());
+    assert_eq!(ds.resize([5]).unwrap_err().to_string(), too_few);
+    let err = ds.resize(()).unwrap_err();
+    assert_eq!(err.to_string(), "Cannot resize a dataset of 2 dimensions to a shape of 0");
+    let err = ds.resize((5, 3, 1)).unwrap_err();
+    assert_eq!(err.to_string(), "Cannot resize a dataset of 2 dimensions to a shape of 3");
+    assert_eq!(ds.shape(), [1, 3]);
+
+    ds.resize((5, 4)).unwrap();
+    assert_eq!(ds.shape(), [5, 4]);
+
+    let ds = file
+        .new_dataset::<i32>()
+        .shape([1.., 1.., 1.., 1.., 1.., 1.., 1.., 1..])
+        .chunk([1; 8])
+        .create("e")
+        .unwrap();
+    let err = ds.resize(1).unwrap_err();
+    assert_eq!(err.to_string(), "Cannot resize a dataset of 8 dimensions to a shape of 1");
+    assert_eq!(ds.shape(), [1; 8]);
+}
+
+#[test]
 fn test_chunk_rank_must_match_dataset_rank() {
     let file = new_in_memory_file().unwrap();
     // A 1-D chunk on a 2-D dataset is rejected in Rust before reaching FFI

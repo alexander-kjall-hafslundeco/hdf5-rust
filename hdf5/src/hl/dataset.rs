@@ -151,8 +151,18 @@ impl Dataset {
         for dim in &shape.dims() {
             dims.push(*dim as _);
         }
-        h5try!(H5Dset_extent(self.id(), dims.as_ptr()));
-        Ok(())
+        h5lock!({
+            // H5Dset_extent reads as many dimensions as the dataset has, whatever it is given
+            let ndim = self.space()?.ndim();
+            ensure!(
+                dims.len() == ndim,
+                "Cannot resize a dataset of {} dimensions to a shape of {}",
+                ndim,
+                dims.len()
+            );
+            h5try!(H5Dset_extent(self.id(), dims.as_ptr()));
+            Ok(())
+        })
     }
 
     /// Returns the pipeline of filters used in this dataset.
