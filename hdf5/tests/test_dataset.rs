@@ -905,7 +905,10 @@ fn test_empty_as_datatype_preserves_opaque() -> hdf5::Result<()> {
     let dataset = file.new_dataset_builder().empty_as(&dtype).shape(3).create("data")?;
     let stored_type = dataset.dtype()?;
 
-    assert_eq!(hdf5::h5lock!(H5Tget_class(stored_type.id())), H5T_class_t::H5T_OPAQUE);
+    assert_eq!(
+        hdf5::sync::sync(|| unsafe { H5Tget_class(stored_type.id()) }),
+        H5T_class_t::H5T_OPAQUE
+    );
     assert_eq!(stored_type.size(), 16);
     Ok(())
 }
@@ -948,7 +951,10 @@ fn test_empty_as_datatype_preserves_bitfield_layout() -> hdf5::Result<()> {
     let dataset = file.new_dataset_builder().empty_as(&dtype).shape(3).create("data")?;
     let stored_type = dataset.dtype()?;
 
-    assert_eq!(hdf5::h5lock!(H5Tget_class(stored_type.id())), H5T_class_t::H5T_BITFIELD);
+    assert_eq!(
+        hdf5::sync::sync(|| unsafe { H5Tget_class(stored_type.id()) }),
+        H5T_class_t::H5T_BITFIELD
+    );
     assert_eq!(stored_type.bitfield_layout()?, layout);
     Ok(())
 }

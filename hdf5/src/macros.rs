@@ -85,8 +85,9 @@ macro_rules! assert_err_re {
 }
 
 /// Run code containing HDF5 calls in a closure synchronized by a global reentrant mutex.
-#[macro_export]
-#[doc(hidden)]
+///
+/// The expression is wrapped in an `unsafe` block. The macro must therefore stay private
+/// to the crate, so that every use of it is an `unsafe` block written in this crate.
 macro_rules! h5lock {
     ($expr:expr) => {{
         #[allow(clippy::redundant_closure)]
@@ -98,20 +99,20 @@ macro_rules! h5lock {
 }
 
 /// Convert result of an HDF5 call to `hdf5::Result` (guarded by a global reentrant mutex).
-#[macro_export]
-#[doc(hidden)]
+///
+/// Wraps the expression in an `unsafe` block like `h5lock!` and must stay private as well.
 macro_rules! h5call {
     ($expr:expr) => {
-        $crate::h5lock!($crate::h5check($expr))
+        h5lock!($crate::h5check($expr))
     };
 }
 
 /// `h5try!(..)` is a convenience shortcut for `try!(h5call!(..))`.
-#[macro_export]
-#[doc(hidden)]
+///
+/// Wraps the expression in an `unsafe` block like `h5lock!` and must stay private as well.
 macro_rules! h5try {
     ($expr:expr) => {
-        match $crate::h5call!($expr) {
+        match h5call!($expr) {
             Ok(value) => value,
             Err(err) => return Err(From::from(err)),
         }

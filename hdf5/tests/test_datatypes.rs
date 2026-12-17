@@ -209,7 +209,7 @@ pub fn test_with_byte_order_committed_datatype() -> hdf5::Result<()> {
 pub fn test_opaque_datatype_class() -> hdf5::Result<()> {
     let datatype = Datatype::opaque(16)?;
 
-    let class = hdf5::h5lock!(H5Tget_class(datatype.id()));
+    let class = hdf5::sync::sync(|| unsafe { H5Tget_class(datatype.id()) });
 
     assert_eq!(class, H5T_class_t::H5T_OPAQUE);
     Ok(())
@@ -409,7 +409,7 @@ pub fn test_bitfield_layout_rejects_offset_beyond_file_format() -> hdf5::Result<
         .bit_precision(8)
         .build()?;
     let datatype = Datatype::from_bitfield_layout(&layout)?;
-    hdf5::h5call!(H5Tset_offset(datatype.id(), 70_000))?;
+    hdf5::sync::sync(|| hdf5::h5check(unsafe { H5Tset_offset(datatype.id(), 70_000) }))?;
 
     let error = datatype.bitfield_layout().unwrap_err();
 
@@ -428,7 +428,7 @@ pub fn test_bitfield_layout_rejects_precision_beyond_file_format() -> hdf5::Resu
         .bit_precision(8)
         .build()?;
     let datatype = Datatype::from_bitfield_layout(&layout)?;
-    hdf5::h5call!(H5Tset_precision(datatype.id(), 70_000))?;
+    hdf5::sync::sync(|| hdf5::h5check(unsafe { H5Tset_precision(datatype.id(), 70_000) }))?;
 
     let error = datatype.bitfield_layout().unwrap_err();
 
@@ -442,7 +442,7 @@ pub fn test_bitfield_layout_rejects_precision_beyond_file_format() -> hdf5::Resu
 #[test]
 pub fn test_integer_layout_rejects_offset_beyond_file_format() -> hdf5::Result<()> {
     let datatype = Datatype::from_type::<u8>()?;
-    hdf5::h5call!(H5Tset_offset(datatype.id(), 70_000))?;
+    hdf5::sync::sync(|| hdf5::h5check(unsafe { H5Tset_offset(datatype.id(), 70_000) }))?;
 
     let error = datatype.integer_layout().unwrap_err();
 
@@ -456,7 +456,7 @@ pub fn test_integer_layout_rejects_offset_beyond_file_format() -> hdf5::Result<(
 #[test]
 pub fn test_integer_layout_rejects_precision_beyond_file_format() -> hdf5::Result<()> {
     let datatype = Datatype::from_type::<u8>()?;
-    hdf5::h5call!(H5Tset_precision(datatype.id(), 70_000))?;
+    hdf5::sync::sync(|| hdf5::h5check(unsafe { H5Tset_precision(datatype.id(), 70_000) }))?;
 
     let error = datatype.integer_layout().unwrap_err();
 
@@ -710,8 +710,8 @@ pub fn test_float_layout_rejects_integer_datatype() -> hdf5::Result<()> {
 #[test]
 pub fn test_float_layout_rejects_exponent_position_beyond_file_format() -> hdf5::Result<()> {
     let datatype = Datatype::from_type::<f32>()?;
-    hdf5::h5call!(H5Tset_precision(datatype.id(), 320))?;
-    hdf5::h5call!(H5Tset_fields(datatype.id(), 31, 300, 8, 0, 23))?;
+    hdf5::sync::sync(|| hdf5::h5check(unsafe { H5Tset_precision(datatype.id(), 320) }))?;
+    hdf5::sync::sync(|| hdf5::h5check(unsafe { H5Tset_fields(datatype.id(), 31, 300, 8, 0, 23) }))?;
 
     let error = datatype.float_layout().unwrap_err();
 
@@ -1504,7 +1504,7 @@ pub fn test_vlen_datatype_class() -> hdf5::Result<()> {
 
     let sequence = Datatype::vlen(&base)?;
 
-    assert_eq!(hdf5::h5lock!(H5Tget_class(sequence.id())), H5T_class_t::H5T_VLEN);
+    assert_eq!(hdf5::sync::sync(|| unsafe { H5Tget_class(sequence.id()) }), H5T_class_t::H5T_VLEN);
     Ok(())
 }
 

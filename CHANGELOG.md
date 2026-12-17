@@ -1,6 +1,7 @@
 # Changelog
 
 ## hdf5 unreleased
+- **Breaking:** Removed the exported macros `h5lock!`, `h5call!` and `h5try!`. They wrapped the expression of the caller in an `unsafe` block, so a crate without any `unsafe` code (also one with `#![forbid(unsafe_code)]`) could dereference raw pointers and call `unsafe` functions through them. `hdf5::h5lock!(..)`, `hdf5::h5call!(..)` and `hdf5::h5try!(..)` no longer compile. Write the `unsafe` block yourself and use the function the macros were built on: `hdf5::sync::sync(|| unsafe { expr })` instead of `h5lock!(expr)`, `hdf5::sync::sync(|| hdf5::h5check(unsafe { expr }))` instead of `h5call!(expr)`, and the latter followed by `?` instead of `h5try!(expr)`
 ## hdf5-derive unreleased
 ## hdf5-types unreleased
 ## hdf5-sys unreleased
