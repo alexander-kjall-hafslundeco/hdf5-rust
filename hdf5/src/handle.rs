@@ -26,10 +26,18 @@ impl Handle {
 
     /// Create a handle from object ID by cloning it
     pub fn try_borrow(id: hid_t) -> Result<Self> {
-        // It's ok to just call try_new() since it may not decref the object
-        let handle = Self::try_new(id)?;
-        handle.incref();
-        Ok(handle)
+        // The lock is held from the validity check until the reference is taken,
+        // so another thread can not close the object in between
+        h5lock!({
+            // It's ok to just call try_new() since it may not decref the object
+            let handle = Self::try_new(id)?;
+            if let Err(err) = h5call!(H5Iinc_ref(id)) {
+                // No reference was taken, so there is none to release in the destructor
+                mem::forget(handle);
+                return Err(err);
+            }
+            Ok(handle)
+        })
     }
 
     pub const fn invalid() -> Self {
@@ -42,9 +50,11 @@ impl Handle {
 
     /// Increment the reference count of the handle
     pub fn incref(&self) {
-        if self.is_valid_user_id() {
-            h5lock!(H5Iinc_ref(self.id));
-        }
+        h5lock!({
+            if self.is_valid_user_id() {
+                H5Iinc_ref(self.id);
+            }
+        });
     }
 
     /// Decrease the reference count of the handle
