@@ -619,8 +619,15 @@ impl Default for Alignment {
     }
 }
 
+/// Compares two floating-point settings like `==`, except that NaN is equal to NaN.
+///
+/// This makes the comparison reflexive, which the `Eq` impls of the types below promise.
+fn float_eq(a: f64, b: f64) -> bool {
+    a == b || (a.is_nan() && b.is_nan())
+}
+
 /// Raw data chunk cache parameters.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug)]
 pub struct ChunkCache {
     /// The number of objects in the cache.
     pub nslots: usize,
@@ -633,6 +640,13 @@ pub struct ChunkCache {
 impl Default for ChunkCache {
     fn default() -> Self {
         Self { nslots: 521, nbytes: 1024 * 1024, w0: 0.75 }
+    }
+}
+
+impl PartialEq for ChunkCache {
+    fn eq(&self, other: &Self) -> bool {
+        let Self { nslots, nbytes, w0 } = *self;
+        nslots == other.nslots && nbytes == other.nbytes && float_eq(w0, other.w0)
     }
 }
 
@@ -775,7 +789,7 @@ impl From<MetadataWriteStrategy> for c_int {
 }
 
 /// Metadata cache configuration.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct MetadataCacheConfig {
     /// Whether the adaptive cache resize report function is enabled.
     pub rpt_fcn_enabled: bool,
@@ -845,6 +859,72 @@ pub struct MetadataCacheConfig {
     pub dirty_bytes_threshold: usize,
     /// Strategy for writing metadata to disk.
     pub metadata_write_strategy: MetadataWriteStrategy,
+}
+
+impl PartialEq for MetadataCacheConfig {
+    fn eq(&self, other: &Self) -> bool {
+        // destructured without `..` so that a new field can not be left out of the comparison
+        let Self {
+            rpt_fcn_enabled,
+            open_trace_file,
+            close_trace_file,
+            trace_file_name,
+            evictions_enabled,
+            set_initial_size,
+            initial_size,
+            min_clean_fraction,
+            max_size,
+            min_size,
+            epoch_length,
+            incr_mode,
+            lower_hr_threshold,
+            increment,
+            apply_max_increment,
+            max_increment,
+            flash_incr_mode,
+            flash_multiple,
+            flash_threshold,
+            decr_mode,
+            upper_hr_threshold,
+            decrement,
+            apply_max_decrement,
+            max_decrement,
+            epochs_before_eviction,
+            apply_empty_reserve,
+            empty_reserve,
+            dirty_bytes_threshold,
+            metadata_write_strategy,
+        } = self;
+        *rpt_fcn_enabled == other.rpt_fcn_enabled
+            && *open_trace_file == other.open_trace_file
+            && *close_trace_file == other.close_trace_file
+            && *trace_file_name == other.trace_file_name
+            && *evictions_enabled == other.evictions_enabled
+            && *set_initial_size == other.set_initial_size
+            && *initial_size == other.initial_size
+            && float_eq(*min_clean_fraction, other.min_clean_fraction)
+            && *max_size == other.max_size
+            && *min_size == other.min_size
+            && *epoch_length == other.epoch_length
+            && *incr_mode == other.incr_mode
+            && float_eq(*lower_hr_threshold, other.lower_hr_threshold)
+            && float_eq(*increment, other.increment)
+            && *apply_max_increment == other.apply_max_increment
+            && *max_increment == other.max_increment
+            && *flash_incr_mode == other.flash_incr_mode
+            && float_eq(*flash_multiple, other.flash_multiple)
+            && float_eq(*flash_threshold, other.flash_threshold)
+            && *decr_mode == other.decr_mode
+            && float_eq(*upper_hr_threshold, other.upper_hr_threshold)
+            && float_eq(*decrement, other.decrement)
+            && *apply_max_decrement == other.apply_max_decrement
+            && *max_decrement == other.max_decrement
+            && *epochs_before_eviction == other.epochs_before_eviction
+            && *apply_empty_reserve == other.apply_empty_reserve
+            && float_eq(*empty_reserve, other.empty_reserve)
+            && *dirty_bytes_threshold == other.dirty_bytes_threshold
+            && *metadata_write_strategy == other.metadata_write_strategy
+    }
 }
 
 impl Eq for MetadataCacheConfig {}

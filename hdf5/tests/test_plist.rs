@@ -428,6 +428,70 @@ fn test_fapl_set_small_data_block_size() -> hdf5::Result<()> {
 }
 
 #[test]
+fn test_chunk_cache_eq() {
+    fn assert_eq_impl<T: Eq>(_: &T) {}
+
+    let a = ChunkCache { nslots: 521, nbytes: 1 << 20, w0: 0.75 };
+    assert_eq_impl(&a);
+    assert_eq!(a, a);
+    assert_eq!(a, ChunkCache::default());
+    assert_ne!(a, ChunkCache { nslots: 522, ..a });
+    assert_ne!(a, ChunkCache { nbytes: 1 << 21, ..a });
+    assert_ne!(a, ChunkCache { w0: 0.5, ..a });
+    assert_eq!(ChunkCache { w0: 0.0, ..a }, ChunkCache { w0: -0.0, ..a });
+
+    // equality must stay reflexive when the float is NaN
+    let nan = ChunkCache { w0: f64::NAN, ..a };
+    assert_eq!(nan, nan);
+    assert_eq!(nan, ChunkCache { w0: -f64::NAN, ..a });
+    assert_ne!(nan, a);
+    assert_ne!(a, nan);
+    assert_ne!(nan, ChunkCache { nslots: 522, ..nan });
+    assert!(vec![a, nan].contains(&nan));
+}
+
+#[test]
+fn test_mdc_config_eq() {
+    fn assert_eq_impl<T: Eq>(_: &T) {}
+    type Set = fn(&mut MetadataCacheConfig, f64);
+
+    let a = MetadataCacheConfig::default();
+    assert_eq_impl(&a);
+    assert_eq!(a, a.clone());
+    assert_ne!(a, MetadataCacheConfig { rpt_fcn_enabled: true, ..a.clone() });
+    assert_ne!(a, MetadataCacheConfig { trace_file_name: "x".into(), ..a.clone() });
+    assert_ne!(a, MetadataCacheConfig { initial_size: 1, ..a.clone() });
+    assert_ne!(a, MetadataCacheConfig { epochs_before_eviction: 1, ..a.clone() });
+    assert_ne!(a, MetadataCacheConfig { dirty_bytes_threshold: 1, ..a.clone() });
+
+    let float_fields: [Set; 8] = [
+        |c, v| c.min_clean_fraction = v,
+        |c, v| c.lower_hr_threshold = v,
+        |c, v| c.increment = v,
+        |c, v| c.flash_multiple = v,
+        |c, v| c.flash_threshold = v,
+        |c, v| c.upper_hr_threshold = v,
+        |c, v| c.decrement = v,
+        |c, v| c.empty_reserve = v,
+    ];
+    for set in float_fields {
+        // a different value in any float field is a difference ...
+        let mut b = a.clone();
+        set(&mut b, 0.123);
+        assert_ne!(a, b);
+        assert_eq!(b, b.clone());
+        // ... and a NaN in it is equal to itself, but to nothing else
+        let mut nan = a.clone();
+        set(&mut nan, f64::NAN);
+        assert_eq!(nan, nan);
+        assert_eq!(nan, nan.clone());
+        assert_ne!(nan, a);
+        assert_ne!(a, nan);
+        assert_ne!(nan, b);
+    }
+}
+
+#[test]
 fn test_fapl_set_mdc_config() -> hdf5::Result<()> {
     let mdc_config_1 = MetadataCacheConfig {
         rpt_fcn_enabled: false,
