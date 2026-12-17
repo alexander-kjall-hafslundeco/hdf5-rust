@@ -32,7 +32,19 @@ unsafe fn get_points_selection(space_id: hid_t) -> Result<Array2<Ix>> {
     Ok(Array2::from_shape_vec_unchecked((npoints, ndim), coords))
 }
 
+/// Checks that a raw selection has one entry per dimension of the dataspace.
+///
+/// `H5Sselect_elements` and `H5Sselect_hyperslab` read `rank` values per point / per array
+/// from the pointers they are given and can not know how long the arrays are, so this must
+/// be verified before calling them.
+unsafe fn check_selection_ndim(space_id: hid_t, sel_ndim: usize) -> Result<()> {
+    let ndim = h5check(H5Sget_simple_extent_ndims(space_id))? as usize;
+    ensure!(sel_ndim == ndim, "Selection ndim ({}) != dataspace ndim ({})", sel_ndim, ndim);
+    Ok(())
+}
+
 unsafe fn set_points_selection(space_id: hid_t, coords: ArrayView2<Ix>) -> Result<()> {
+    check_selection_ndim(space_id, coords.shape()[1])?;
     let nelem = coords.shape()[0] as _;
     let same_size = mem::size_of::<hsize_t>() == mem::size_of::<Ix>();
     let coords = match (coords.as_slice(), same_size) {
@@ -78,6 +90,7 @@ unsafe fn get_regular_hyperslab(space_id: hid_t) -> Result<Option<RawHyperslab>>
 }
 
 unsafe fn set_regular_hyperslab(space_id: hid_t, hyper: &RawHyperslab) -> Result<()> {
+    check_selection_ndim(space_id, hyper.len())?;
     let (mut start, mut stride, mut count, mut block) = (vec![], vec![], vec![], vec![]);
     for slice_info in hyper.iter() {
         start.push(slice_info.start as _);

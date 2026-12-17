@@ -305,6 +305,43 @@ mod tests {
     }
 
     #[test]
+    fn test_dataspace_select_raw_ndim_mismatch() -> Result<()> {
+        use crate::hl::selection::{RawSelection, RawSlice, Selection};
+        use ndarray::Array2;
+
+        let space1 = Dataspace::try_new(10)?;
+        let space3 = Dataspace::try_new((10, 10, 10))?;
+        let space8 = Dataspace::try_new([10; 8])?;
+
+        // points: fewer / more columns than the dataspace has dimensions
+        let points = Selection::from(Array2::from_shape_vec((4, 1), vec![0, 1, 2, 3]).unwrap())
+            .into_raw([10])?;
+        assert!(matches!(points, RawSelection::Points(_)));
+        assert_err!(space3.select_raw(points.clone()), "Selection ndim (1) != dataspace ndim (3)");
+        assert_err!(space8.select_raw(points.clone()), "Selection ndim (1) != dataspace ndim (8)");
+        assert_eq!(space1.select_raw(points)?.selection_size(), 4);
+        let points = RawSelection::Points(Array2::zeros((2, 3)));
+        assert_err!(space1.select_raw(points.clone()), "Selection ndim (3) != dataspace ndim (1)");
+        assert_eq!(space3.select_raw(points)?.selection_size(), 2);
+
+        // hyperslab: fewer / more slices than the dataspace has dimensions
+        let hyper = Selection::from(1..3).into_raw([10])?;
+        assert!(matches!(hyper, RawSelection::RegularHyperslab(_)));
+        assert_err!(space3.select_raw(hyper.clone()), "Selection ndim (1) != dataspace ndim (3)");
+        assert_err!(space8.select_raw(hyper.clone()), "Selection ndim (1) != dataspace ndim (8)");
+        assert_eq!(space1.select_raw(hyper)?.selection_size(), 2);
+        let hyper = vec![RawSlice::new(1, 1, Some(2), 1); 3];
+        assert_err!(space1.select_raw(hyper.clone()), "Selection ndim (3) != dataspace ndim (1)");
+        assert_eq!(space3.select_raw(hyper)?.selection_size(), 8);
+
+        // selections without per-dimension data still apply to any dataspace
+        assert_eq!(space3.select_raw(RawSelection::None)?.selection_size(), 0);
+        assert_eq!(space3.select_raw(RawSelection::All)?.selection_size(), 1000);
+
+        Ok(())
+    }
+
+    #[test]
     fn test_dataspace_copy() -> Result<()> {
         let space = Dataspace::try_new((5, 6..=10, 7..))?;
         let space_copy = space.copy();
