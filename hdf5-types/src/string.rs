@@ -44,6 +44,19 @@ impl fmt::Display for StringError {
 
 // ================================================================================
 
+/// Returns the longest prefix of `bytes` that is valid UTF-8.
+///
+/// The string types in this module implement `H5Type`, so the HDF5 library fills them directly
+/// with bytes stored in a file. HDF5 does not check those bytes against the character set of the
+/// datatype, so they must be validated at the point where a `&str` is produced.
+#[inline]
+fn valid_utf8_prefix(bytes: &[u8]) -> &str {
+    match str::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(err) => str::from_utf8(&bytes[..err.valid_up_to()]).unwrap_or_default(),
+    }
+}
+
 macro_rules! impl_string_eq {
     ($lhs:ty, $rhs:ty $(,const $N:ident:  usize)*) => {
         impl<'a $(,const $N: usize)*> PartialEq<$rhs> for $lhs {
@@ -258,9 +271,13 @@ impl VarLenAscii {
     }
 
     /// Returns the contents of the string as a string slice.
+    ///
+    /// The contents may have been read from a file and are not guaranteed to be valid UTF-8.
+    /// If they are not, the returned slice ends before the first invalid byte sequence; use
+    /// [`as_bytes`](Self::as_bytes) to access all of the bytes.
     #[inline]
     pub fn as_str(&self) -> &str {
-        unsafe { str::from_utf8_unchecked(self.as_bytes()) }
+        valid_utf8_prefix(self.as_bytes())
     }
 
     /// Converts a byte slice into a `VarLenAscii` without checking that the string contains only
@@ -369,10 +386,10 @@ impl VarLenUnicode {
         libc::strlen(self.ptr as *const _)
     }
 
-    /// Returns the length of `self`.
+    /// Returns the length of `self` in bytes (the length of [`as_bytes`](Self::as_bytes)).
     #[inline]
     pub fn len(&self) -> usize {
-        self.as_str().len()
+        unsafe { self.raw_len() }
     }
 
     /// Returns `true` if `self` has a length of zero bytes.
@@ -399,9 +416,13 @@ impl VarLenUnicode {
     }
 
     /// Returns the contents of the string as a string slice.
+    ///
+    /// The contents may have been read from a file and are not guaranteed to be valid UTF-8.
+    /// If they are not, the returned slice ends before the first invalid byte sequence; use
+    /// [`as_bytes`](Self::as_bytes) to access all of the bytes.
     #[inline]
     pub fn as_str(&self) -> &str {
-        unsafe { str::from_utf8_unchecked(self.as_bytes()) }
+        valid_utf8_prefix(self.as_bytes())
     }
 
     /// Converts a byte slice into a `VarLenUnicode` without checking that the string contains only
@@ -493,9 +514,13 @@ impl<const N: usize> FixedAscii<N> {
     }
 
     /// Returns the contents of the string as a string slice.
+    ///
+    /// The contents may have been read from a file and are not guaranteed to be valid UTF-8.
+    /// If they are not, the returned slice ends before the first invalid byte sequence; use
+    /// [`as_bytes`](Self::as_bytes) to access all of the bytes.
     #[inline]
     pub fn as_str(&self) -> &str {
-        unsafe { str::from_utf8_unchecked(self.as_bytes()) }
+        valid_utf8_prefix(self.as_bytes())
     }
 
     /// Converts a byte slice into a `FixedAscii` without checking that the string is valid ASCII,
@@ -587,10 +612,10 @@ impl<const N: usize> FixedUnicode<N> {
         N
     }
 
-    /// Returns the length of `self`.
+    /// Returns the length of `self` in bytes (the length of [`as_bytes`](Self::as_bytes)).
     #[inline]
     pub fn len(&self) -> usize {
-        self.as_str().len()
+        self.raw_len()
     }
 
     /// Returns `true` if `self` has a length of zero bytes.
@@ -612,9 +637,13 @@ impl<const N: usize> FixedUnicode<N> {
     }
 
     /// Returns the contents of the string as a string slice.
+    ///
+    /// The contents may have been read from a file and are not guaranteed to be valid UTF-8.
+    /// If they are not, the returned slice ends before the first invalid byte sequence; use
+    /// [`as_bytes`](Self::as_bytes) to access all of the bytes.
     #[inline]
     pub fn as_str(&self) -> &str {
-        unsafe { str::from_utf8_unchecked(self.as_bytes()) }
+        valid_utf8_prefix(self.as_bytes())
     }
 
     /// Converts a byte slice into a `FixedUnicode` without checking that the string is valid UTF-8,
@@ -863,5 +892,54 @@ pub mod tests {
         assert_eq!(unicode.len(), 0);
         let string = unicode.as_str();
         assert_eq!(string, "");
+    }
+
+    // Values of these types are filled in by the HDF5 library with bytes taken from a file,
+    // which need not be valid UTF-8 (or ASCII) whatever the character set of the datatype says.
+    macro_rules! check_invalid_utf8 {
+        ($s:expr, $bytes:expr, $prefix:expr) => {{
+            let (s, bytes, prefix): (_, &[u8], &str) = ($s, $bytes, $prefix);
+            assert_eq!(s.as_bytes(), bytes);
+            assert_eq!(s.len(), bytes.len());
+            assert!(!s.is_empty());
+            assert_eq!(s.as_str(), prefix);
+            assert!(str::from_utf8(s.as_str().as_bytes()).is_ok());
+            assert_eq!(&*s, prefix);
+            assert_eq!(&s[..], prefix);
+            assert_eq!(s.borrow() as &str, prefix);
+            assert_eq!(s.as_ref() as &str, prefix);
+            assert_eq!(s.chars().count(), prefix.chars().count());
+            assert_eq!(format!("{}", s), prefix);
+            assert_eq!(format!("{:?}", s), format!("{:?}", prefix));
+            assert_eq!(s, prefix);
+            let v: &str = (&s).into();
+            assert_eq!(v, prefix);
+            let v: String = s.clone().into();
+            assert_eq!(v, prefix);
+            let v: Vec<u8> = s.clone().into();
+            assert_eq!(v, bytes);
+        }};
+    }
+
+    #[test]
+    pub fn test_invalid_utf8() {
+        // truncated multi-byte sequence, invalid byte in the middle, invalid first byte
+        let cases: [(&[u8], &str); 4] = [
+            (b"abc\xf0", "abc"),
+            (b"caf\xe9 \xff\xfe", "caf"),
+            (b"\xffabc", ""),
+            (b"\xc3\xa9\xe2\x82", "\u{e9}"),
+        ];
+        for (bytes, prefix) in cases {
+            unsafe {
+                check_invalid_utf8!(VA::from_bytes(bytes), bytes, prefix);
+                check_invalid_utf8!(VU::from_bytes(bytes), bytes, prefix);
+                check_invalid_utf8!(FA::from_bytes(bytes), bytes, prefix);
+                check_invalid_utf8!(FU::from_bytes(bytes), bytes, prefix);
+            }
+        }
+        // a fixed-length string that fills its buffer and ends in a truncated sequence
+        check_invalid_utf8!(FixedAscii::<4> { buf: *b"abc\xf0" }, b"abc\xf0", "abc");
+        check_invalid_utf8!(FixedUnicode::<4> { buf: *b"abc\xf0" }, b"abc\xf0", "abc");
     }
 }

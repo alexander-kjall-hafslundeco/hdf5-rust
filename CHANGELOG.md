@@ -3,6 +3,7 @@
 ## hdf5 unreleased
 ## hdf5-derive unreleased
 ## hdf5-types unreleased
+- **Breaking:** `as_str()`, `Deref`, `Borrow<str>`, `AsRef<str>`, `Debug`, `Display` and `String::from` of `VarLenUnicode`, `VarLenAscii`, `FixedUnicode` and `FixedAscii` now yield the longest valid UTF-8 prefix when the stored bytes are not valid UTF-8 (they used to yield an invalid `str`, which is undefined behaviour). `as_bytes()` and `Vec<u8>::from` still return all bytes
 ## hdf5-sys unreleased
 ## hdf5-src unreleased
 
