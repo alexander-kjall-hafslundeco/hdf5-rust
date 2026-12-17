@@ -4,6 +4,7 @@
 ## hdf5-derive unreleased
 ## hdf5-types unreleased
 ## hdf5-sys unreleased
+- **Breaking:** `H5_ITER_STOP` is now `1`, as in `H5public.h` (it was `-1`, the value of `H5_ITER_ERROR`). A callback that returns the constant now stops the iteration successfully instead of failing it; code that relied on the numeric value `-1` must use `H5_ITER_ERROR`
 ## hdf5-src unreleased
 
 ## hdf5 0.15.4

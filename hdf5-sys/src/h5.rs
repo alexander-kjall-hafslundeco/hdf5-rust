@@ -54,7 +54,7 @@ pub enum H5_index_t {
 
 pub const H5_ITER_ERROR: c_int = -1;
 pub const H5_ITER_CONT: c_int = 0;
-pub const H5_ITER_STOP: c_int = -1;
+pub const H5_ITER_STOP: c_int = 1;
 
 pub const HADDR_UNDEF: haddr_t = !0;
 pub const HADDR_MAX: haddr_t = HADDR_UNDEF - 1;
@@ -130,4 +130,60 @@ type H5_atclose_func_t = Option<unsafe extern "C" fn(ctx: *mut c_void)>;
 unsafe extern "C" {
     pub unsafe fn H5atclose(func: H5_atclose_func_t, ctx: *mut c_void) -> herr_t;
     pub unsafe fn H5is_library_terminating(is_terminating: *mut hbool_t) -> herr_t;
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::CStr;
+
+    use super::*;
+    use crate::h5f::{H5F_ACC_TRUNC, H5Fclose, H5Fcreate};
+    use crate::h5g::{H5Gclose, H5Gcreate2};
+    use crate::h5l::{H5L_info_t, H5Literate};
+    use crate::h5p::{H5P_CLS_FILE_ACCESS, H5P_DEFAULT, H5Pclose, H5Pcreate, H5Pset_fapl_core};
+
+    unsafe extern "C" fn stop_at_b(
+        _group: hid_t, name: *const c_char, _info: *const H5L_info_t, op_data: *mut c_void,
+    ) -> herr_t {
+        let visited = unsafe { &mut *op_data.cast::<Vec<String>>() };
+        let name = unsafe { CStr::from_ptr(name) }.to_string_lossy().into_owned();
+        let stop = name == "b";
+        visited.push(name);
+        if stop { H5_ITER_STOP } else { H5_ITER_CONT }
+    }
+
+    // H5_ITER_STOP must short-circuit an iteration successfully, see H5public.h
+    #[test]
+    fn iter_stop_is_not_an_error() {
+        let _lock = crate::LOCK.lock();
+        let mut visited: Vec<String> = Vec::new();
+        let mut idx: hsize_t = 0;
+        unsafe {
+            H5open();
+            let fapl = H5Pcreate(*H5P_CLS_FILE_ACCESS);
+            assert!(fapl >= 0);
+            assert!(H5Pset_fapl_core(fapl, 1 << 16, 0) >= 0);
+            let file = H5Fcreate(c"h5_iter_stop.h5".as_ptr(), H5F_ACC_TRUNC, H5P_DEFAULT, fapl);
+            assert!(file >= 0);
+            for name in [c"a", c"b", c"c"] {
+                let group = H5Gcreate2(file, name.as_ptr(), H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+                assert!(group >= 0);
+                assert!(H5Gclose(group) >= 0);
+            }
+            let ret = H5Literate(
+                file,
+                H5_INDEX_NAME,
+                H5_ITER_INC,
+                &raw mut idx,
+                Some(stop_at_b),
+                (&raw mut visited).cast(),
+            );
+            assert_eq!(ret, H5_ITER_STOP);
+            assert!(H5Fclose(file) >= 0);
+            assert!(H5Pclose(fapl) >= 0);
+        }
+        assert_ne!(H5_ITER_STOP, H5_ITER_ERROR);
+        assert_eq!(visited, ["a", "b"]);
+        assert_eq!(idx, 2);
+    }
 }
