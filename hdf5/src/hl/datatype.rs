@@ -175,8 +175,8 @@ pub enum Conversion {
 }
 
 impl PartialEq<Conversion> for Option<Conversion> {
-    fn eq(&self, _other: &Conversion) -> bool {
-        false
+    fn eq(&self, other: &Conversion) -> bool {
+        self.as_ref() == Some(other)
     }
 }
 
@@ -778,6 +778,31 @@ mod tests {
     use super::*;
     use hdf5_types::{FixedAscii, FixedUnicode};
     use pretty_assertions::assert_str_eq;
+
+    #[test]
+    fn test_option_conversion_eq_ord() {
+        use std::cmp::Ordering;
+
+        let all = [Conversion::NoOp, Conversion::Hard, Conversion::Soft];
+        for &a in &all {
+            for &b in &all {
+                // comparing an `Option<Conversion>` with a `Conversion` agrees with comparing
+                // the conversions, and `==` agrees with `partial_cmp`
+                assert_eq!(Some(a) == b, a == b);
+                assert_eq!(Some(a) != b, a != b);
+                assert_eq!(Some(a).partial_cmp(&b), a.partial_cmp(&b));
+                assert_eq!(Some(a) == b, Some(a).partial_cmp(&b) == Some(Ordering::Equal));
+            }
+            // no conversion path: equal to nothing, ordered after everything
+            assert!(None != a);
+            assert!(None > a);
+        }
+
+        let dtype = Datatype::from_type::<u32>().unwrap();
+        assert!(dtype.conv_to::<u32>() == Conversion::NoOp);
+        assert!(dtype.conv_to::<u16>() != Conversion::NoOp);
+        assert!(dtype.conv_to::<u16>() == Conversion::Hard);
+    }
 
     #[test]
     fn test_is_committed() {
