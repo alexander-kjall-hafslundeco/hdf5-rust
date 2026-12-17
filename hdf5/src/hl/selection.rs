@@ -151,7 +151,10 @@ impl RawHyperslab {
                 Some(count) => count,
                 None => return false,
             };
-            if slice.start != 0 || slice.step != slice.block || count * slice.block != dim {
+            if slice.start != 0
+                || slice.step != slice.block
+                || count.checked_mul(slice.block) != Some(dim)
+            {
                 return false;
             }
         }
@@ -456,7 +459,7 @@ impl From<Range<usize>> for Selection {
 
 impl From<RangeToInclusive<usize>> for SliceOrIndex {
     fn from(val: RangeToInclusive<usize>) -> Self {
-        let end = val.end + 1;
+        let end = val.end.saturating_add(1);
         Self::SliceTo { start: 0, step: 1, end, block: 1 }
     }
 }
@@ -493,7 +496,7 @@ impl From<RangeFrom<usize>> for Selection {
 
 impl From<RangeInclusive<usize>> for SliceOrIndex {
     fn from(val: RangeInclusive<usize>) -> Self {
-        Self::SliceTo { start: *val.start(), step: 1, end: *val.end() + 1, block: 1 }
+        Self::SliceTo { start: *val.start(), step: 1, end: val.end().saturating_add(1), block: 1 }
     }
 }
 
@@ -728,6 +731,12 @@ fn slice_info_to_raw(axis: usize, slice: &SliceOrIndex, dim: Ix) -> Result<RawSl
         SliceOrIndex::SliceTo { start, step, end, block } => {
             ensure!(step >= 1, "Slice stride {} < 1 for axis {}", step, axis);
             ensure!(start <= dim, "Slice start {} {}", start, err_msg());
+            ensure!(
+                start.checked_add(block.saturating_sub(1)).is_some(),
+                "Slice block {} {}",
+                block,
+                err_msg()
+            );
             ensure!(end <= dim, "Slice end {} {}", end, err_msg());
             ensure!(step > 0, "Stride {} {}", step, err_msg());
             let count = slice.count().unwrap();
@@ -736,8 +745,18 @@ fn slice_info_to_raw(axis: usize, slice: &SliceOrIndex, dim: Ix) -> Result<RawSl
         SliceOrIndex::SliceCount { start, step, count, block } => {
             ensure!(step >= 1, "Slice stride {} < 1 for axis {}", step, axis);
             ensure!(start <= dim as _, "Slice start {} {}", start, err_msg());
-            let end = start + block.saturating_sub(1) + step * count.saturating_sub(1);
-            ensure!(end <= dim, "Slice end {} {}", end, err_msg());
+            if count > 0 {
+                // Index of the last selected element; the arithmetic must not wrap, since
+                // libhdf5 validates the selection with the same (wrapping) computation.
+                let last = step
+                    .checked_mul(count - 1)
+                    .and_then(|x| x.checked_add(block.saturating_sub(1)))
+                    .and_then(|x| x.checked_add(start));
+                match last {
+                    Some(last) => ensure!(last < dim, "Slice end {} {}", last, err_msg()),
+                    None => fail!("Slice end {}", err_msg()),
+                }
+            }
             (start, step, count, block)
         }
         SliceOrIndex::Unlimited { start, step, block } => {
@@ -881,7 +900,11 @@ impl Selection {
                 .zip(hyper.iter())
                 .filter_map(|(&r, &s)| match (r.count, s.is_index()) {
                     (Some(_), true) => None,
-                    (Some(count), false) => Some(Ok(count * r.block)),
+                    (Some(count), false) => Some(
+                        count
+                            .checked_mul(r.block)
+                            .ok_or_else(|| "Selection size overflows the address space".into()),
+                    ),
                     (None, _) => {
                         Some(Err("Unable to get the shape for unlimited hyperslab".into()))
                     }
@@ -1347,6 +1370,60 @@ mod test {
             Hyperslab::from_raw(vec![RawSlice::new(0, 2, Some(1), 3)].into()),
             "Blocks can not overlap (axis: 0)"
         );
+    }
+
+    #[test]
+    fn test_hyperslab_into_raw_overflow() -> Result<()> {
+        const MAX: Ix = Ix::MAX;
+        const HALF: Ix = 1 << (Ix::BITS - 1);
+
+        #[track_caller]
+        fn check_err(slice: SliceOrIndex, err: &str) {
+            assert_err!(Hyperslab::from(slice).into_raw([10]), err);
+            assert_err!(Selection::from(slice).into_raw([10]), err);
+            assert_err!(Selection::from(slice).out_shape([10]), err);
+        }
+
+        // the index of the last element wraps around to a value inside the extent
+        let wrapped = "Slice end out of bounds for axis 0 with size 10";
+        check_err(SliceCount { start: 0, step: HALF, count: 3, block: 1 }, wrapped);
+        check_err(SliceCount { start: 5, step: MAX, count: 3, block: 1 }, wrapped);
+        check_err(SliceCount { start: 10, step: MAX, count: 2, block: 1 }, wrapped);
+        check_err(SliceCount { start: 0, step: 2, count: HALF + 1, block: 1 }, wrapped);
+        check_err(SliceCount { start: 2, step: 1, count: 1, block: MAX }, wrapped);
+        check_err(SliceCount { start: 2, step: 1, count: MAX, block: 1 }, wrapped);
+        check_err(
+            SliceTo { start: 2, step: 1, end: 5, block: MAX },
+            &format!("Slice block {MAX} out of bounds for axis 0 with size 10"),
+        );
+
+        // the last element is one past the end, without any overflow
+        let past = "Slice end 10 out of bounds for axis 0 with size 10";
+        check_err(SliceCount { start: 10, step: 1, count: 1, block: 1 }, past);
+        check_err(SliceCount { start: 0, step: 1, count: 11, block: 1 }, past);
+        check_err(SliceCount { start: 9, step: 1, count: 1, block: 2 }, past);
+        check_err(SliceCount { start: 1, step: 3, count: 4, block: 1 }, past);
+
+        // valid selections up to the end of the extent, and empty ones, are still accepted
+        for (slice, shape) in [
+            (SliceCount { start: 0, step: 1, count: 10, block: 1 }, 10),
+            (SliceCount { start: 9, step: 1, count: 1, block: 1 }, 1),
+            (SliceCount { start: 0, step: 3, count: 4, block: 1 }, 4),
+            (SliceCount { start: 8, step: 1, count: 1, block: 2 }, 2),
+            (SliceCount { start: 0, step: MAX, count: 1, block: 10 }, 10),
+            (SliceCount { start: 10, step: 1, count: 0, block: 1 }, 0),
+            (SliceCount { start: 3, step: MAX, count: 0, block: MAX }, 0),
+        ] {
+            assert_eq!(Selection::from(slice).out_shape([10])?, vec![shape], "{slice:?}");
+            Selection::from(slice).into_raw([10])?;
+        }
+
+        // inclusive ranges ending at the largest index must not wrap around to an empty range
+        assert_eq!(SliceOrIndex::from(..=MAX), SliceTo { start: 0, step: 1, end: MAX, block: 1 });
+        assert_eq!(SliceOrIndex::from(3..=MAX), SliceTo { start: 3, step: 1, end: MAX, block: 1 });
+        check_err(SliceOrIndex::from(..=MAX), &format!("Slice end {MAX} {}", &wrapped[10..]));
+
+        Ok(())
     }
 
     #[test]
