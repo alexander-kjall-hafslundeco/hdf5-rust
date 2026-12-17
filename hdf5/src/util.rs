@@ -32,12 +32,15 @@ pub fn string_from_fixed_bytes(bytes: &[c_char], len: usize) -> String {
 }
 
 /// Write a string into a fixed-length char buffer (possibly truncating it).
+///
+/// A string that does not fit is cut at the last character boundary that does, so the buffer
+/// never ends in a partial UTF-8 sequence.
 pub fn string_to_fixed_bytes(s: &str, buf: &mut [c_char]) {
-    let mut s = s;
-    while s.as_bytes().len() > buf.len() {
-        s = &s[..(s.len() - 1)];
+    let mut len = s.len().min(buf.len());
+    while !s.is_char_boundary(len) {
+        len -= 1;
     }
-    let bytes = s.as_bytes();
+    let bytes = &s.as_bytes()[..len];
     unsafe {
         ptr::copy_nonoverlapping(bytes.as_ptr(), buf.as_mut_ptr().cast(), bytes.len());
     }
@@ -95,7 +98,9 @@ mod tests {
 
     use crate::globals::H5E_CANTOPENOBJ;
 
-    use super::{get_h5_str, string_from_cstr, to_cstring};
+    use super::{
+        get_h5_str, string_from_cstr, string_from_fixed_bytes, string_to_fixed_bytes, to_cstring,
+    };
 
     #[test]
     pub fn test_string_cstr() {
@@ -107,6 +112,31 @@ mod tests {
         let c_s2 = to_cstring(s2).unwrap();
         // SAFETY: c_s2 is a valid C string created from a String
         assert_eq!(s2, unsafe { string_from_cstr(c_s2.as_ptr()) });
+    }
+
+    #[test]
+    pub fn test_string_to_fixed_bytes() {
+        // (input, buffer length, expected contents)
+        let cases = [
+            ("", 4, ""),
+            ("abc", 4, "abc"),
+            ("abcd", 4, "abcd"),
+            ("abcdef", 4, "abcd"),
+            ("abc\u{e9}", 5, "abc\u{e9}"),
+            // the truncation point falls inside a multi-byte character
+            ("abc\u{e9}", 4, "abc"),
+            ("ab\u{20ac}", 4, "ab"),
+            ("ab\u{20ac}", 3, "ab"),
+            ("\u{1f600}", 3, ""),
+            ("a\u{1f600}b", 5, "a\u{1f600}"),
+            ("abc", 0, ""),
+        ];
+        for (s, n, expected) in cases {
+            let mut buf = vec![0x7f; n];
+            string_to_fixed_bytes(s, &mut buf);
+            assert_eq!(string_from_fixed_bytes(&buf, n), expected, "{s:?} into {n} bytes");
+            assert!(buf[expected.len()..].iter().all(|&c| c == 0));
+        }
     }
 
     #[test]
