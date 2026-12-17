@@ -1,6 +1,7 @@
 # Changelog
 
 ## hdf5 unreleased
+- **Breaking:** The doc-hidden `hdf5::globals::H5FD_*` file driver id statics are now of type `H5LazyId` instead of `LazyLock<hid_t>` (fixes a lock-order deadlock between threads). `*H5FD_SEC2` works as before; `LazyLock::force(&H5FD_SEC2)` and code naming the type no longer compile
 ## hdf5-derive unreleased
 ## hdf5-types unreleased
 ## hdf5-sys unreleased

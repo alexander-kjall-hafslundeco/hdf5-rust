@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 
 use std::mem;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, OnceLock};
 
 #[cfg(feature = "have-direct")]
 use hdf5_sys::h5p::H5Pset_fapl_direct;
@@ -33,6 +33,34 @@ impl std::ops::Deref for H5GlobalConstant {
                 self.0
             }
         }
+    }
+}
+
+/// An identifier that is obtained from the HDF5 library on first use.
+///
+/// The library lock is taken before the cell is initialised and never the other way
+/// round. A `LazyLock` whose initialiser takes the lock can deadlock: one thread holds
+/// the lock (for instance inside an iteration callback) and waits for the `LazyLock`,
+/// while the thread that runs the initialiser waits for the lock.
+pub struct H5LazyId {
+    id: OnceLock<hid_t>,
+    init: fn() -> hid_t,
+}
+
+impl H5LazyId {
+    const fn new(init: fn() -> hid_t) -> Self {
+        Self { id: OnceLock::new(), init }
+    }
+}
+
+impl std::ops::Deref for H5LazyId {
+    type Target = hid_t;
+
+    fn deref(&self) -> &Self::Target {
+        if let Some(id) = self.id.get() {
+            return id;
+        }
+        h5lock!(self.id.get_or_init(self.init))
     }
 }
 
@@ -415,25 +443,22 @@ pub static H5R_DSET_REG_REF_BUF_SIZE: LazyLock<usize> =
     LazyLock::new(|| mem::size_of::<haddr_t>() + 4);
 
 // File drivers
-pub static H5FD_CORE: LazyLock<hid_t> =
-    LazyLock::new(|| h5lock!(get_driver!(|fapl| H5Pset_fapl_core(fapl, 0, 0))));
-pub static H5FD_SEC2: LazyLock<hid_t> =
-    LazyLock::new(|| h5lock!(get_driver!(|fapl| H5Pset_fapl_sec2(fapl))));
-pub static H5FD_STDIO: LazyLock<hid_t> =
-    LazyLock::new(|| h5lock!(get_driver!(|fapl| H5Pset_fapl_stdio(fapl))));
-pub static H5FD_FAMILY: LazyLock<hid_t> =
-    LazyLock::new(|| h5lock!(get_driver!(|fapl| H5Pset_fapl_family(fapl, 0, 0))));
-pub static H5FD_LOG: LazyLock<hid_t> =
-    LazyLock::new(|| h5lock!(get_driver!(|fapl| H5Pset_fapl_log(fapl, std::ptr::null(), 0, 0))));
-pub static H5FD_MULTI: LazyLock<hid_t> = LazyLock::new(|| {
-    h5lock!(get_driver!(|fapl| H5Pset_fapl_multi(
+pub static H5FD_CORE: H5LazyId = H5LazyId::new(|| get_driver!(|fapl| H5Pset_fapl_core(fapl, 0, 0)));
+pub static H5FD_SEC2: H5LazyId = H5LazyId::new(|| get_driver!(|fapl| H5Pset_fapl_sec2(fapl)));
+pub static H5FD_STDIO: H5LazyId = H5LazyId::new(|| get_driver!(|fapl| H5Pset_fapl_stdio(fapl)));
+pub static H5FD_FAMILY: H5LazyId =
+    H5LazyId::new(|| get_driver!(|fapl| H5Pset_fapl_family(fapl, 0, 0)));
+pub static H5FD_LOG: H5LazyId =
+    H5LazyId::new(|| get_driver!(|fapl| H5Pset_fapl_log(fapl, std::ptr::null(), 0, 0)));
+pub static H5FD_MULTI: H5LazyId = H5LazyId::new(|| {
+    get_driver!(|fapl| H5Pset_fapl_multi(
         fapl,
         std::ptr::null(),
         std::ptr::null(),
         std::ptr::null(),
         std::ptr::null(),
         0
-    )))
+    ))
 });
 
 // MPI-IO file driver
@@ -443,19 +468,19 @@ link_hid!(H5FD_MPIO, hdf5_sys::h5fd::H5FD_MPIO);
 pub static H5FD_MPIO: LazyLock<hid_t> = LazyLock::new(|| H5I_INVALID_HID);
 
 #[cfg(all(not(feature = "2.0.0"), all(feature = "have-parallel", feature = "mpio")))]
-pub static H5FD_MPIO: LazyLock<hid_t> = LazyLock::new(|| h5lock!(hdf5_sys::h5fd::H5FD_mpio_init()));
+pub static H5FD_MPIO: H5LazyId = H5LazyId::new(|| unsafe { hdf5_sys::h5fd::H5FD_mpio_init() });
 #[cfg(all(not(feature = "2.0.0"), not(all(feature = "have-parallel", feature = "mpio"))))]
 pub static H5FD_MPIO: LazyLock<hid_t> = LazyLock::new(|| H5I_INVALID_HID);
 
 // Direct VFD
 #[cfg(feature = "have-direct")]
-pub static H5FD_DIRECT: LazyLock<hid_t> =
-    LazyLock::new(|| h5lock!(get_driver!(|fapl| H5Pset_fapl_direct(fapl, 0, 0, 0))));
+pub static H5FD_DIRECT: H5LazyId =
+    H5LazyId::new(|| get_driver!(|fapl| H5Pset_fapl_direct(fapl, 0, 0, 0)));
 #[cfg(not(feature = "have-direct"))]
 pub static H5FD_DIRECT: LazyLock<hid_t> = LazyLock::new(|| H5I_INVALID_HID);
 
 #[cfg(target_os = "windows")]
-pub static H5FD_WINDOWS: LazyLock<hid_t> = LazyLock::new(|| *H5FD_SEC2);
+pub static H5FD_WINDOWS: H5LazyId = H5LazyId::new(|| *H5FD_SEC2);
 
 #[cfg(test)]
 mod tests {
@@ -464,9 +489,43 @@ mod tests {
     use hdf5_sys::{h5::haddr_t, h5i::H5I_INVALID_HID};
 
     use super::{
-        H5E_DATASET, H5E_ERR_CLS, H5P_LST_LINK_ACCESS_ID, H5P_ROOT, H5R_DSET_REG_REF_BUF_SIZE,
-        H5R_OBJ_REF_BUF_SIZE, H5T_IEEE_F32BE, H5T_NATIVE_INT,
+        H5E_DATASET, H5E_ERR_CLS, H5FD_CORE, H5FD_SEC2, H5LazyId, H5P_LST_LINK_ACCESS_ID, H5P_ROOT,
+        H5R_DSET_REG_REF_BUF_SIZE, H5R_OBJ_REF_BUF_SIZE, H5T_IEEE_F32BE, H5T_NATIVE_INT,
     };
+
+    #[test]
+    pub fn test_driver_ids() {
+        assert!(*H5FD_SEC2 > 0);
+        assert!(*H5FD_CORE > 0);
+        assert_ne!(*H5FD_SEC2, *H5FD_CORE);
+        assert_eq!(*H5FD_SEC2, *H5FD_SEC2);
+    }
+
+    /// One thread asks for the identifier while it holds the library lock, the other one
+    /// without holding it. The initialiser needs the library lock as well.
+    #[test]
+    pub fn test_lazy_id_with_library_lock_held() {
+        use std::sync::Barrier;
+        use std::thread;
+        use std::time::Duration;
+
+        let id = H5LazyId::new(|| h5lock!(42));
+        let barrier = Barrier::new(2);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                h5lock!({
+                    barrier.wait();
+                    // let the other thread get as far as it can without the lock
+                    thread::sleep(Duration::from_millis(50));
+                    assert_eq!(*id, 42);
+                });
+            });
+            scope.spawn(|| {
+                barrier.wait();
+                assert_eq!(*id, 42);
+            });
+        });
+    }
 
     #[test]
     pub fn test_lazy_globals() {
