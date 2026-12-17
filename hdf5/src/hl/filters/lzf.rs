@@ -60,6 +60,11 @@ extern "C" fn set_local_lzf(dcpl_id: hid_t, type_id: hid_t, _space_id: hid_t) ->
         return -1;
     }
     nelmts = nelmts.max(3);
+    if nelmts > values.len() {
+        // H5Pget_filter_by_id2 reports the number of values the filter has: H5Pmodify_filter
+        // must not be told to read more values than `values` holds.
+        values.resize(nelmts, 0);
+    }
     if values[0] == 0 {
         values[0] = LZF_FILTER_VERSION;
     }
@@ -155,4 +160,52 @@ unsafe fn filter_lzf_decompress(
     *buf = outbuf;
     *buf_size = outbuf_size as _;
     status as _
+}
+
+#[cfg(test)]
+mod tests {
+    use hdf5_sys::h5d::H5Dget_create_plist;
+    use hdf5_sys::h5p::H5Pclose;
+
+    use super::*;
+    use crate::test::with_tmp_file;
+
+    #[test]
+    fn test_lzf_set_local_many_cd_values() {
+        // more cd_values than the 8 that `set_local_lzf` allocates at first
+        let cd_values: Vec<c_uint> = vec![0; 64];
+        with_tmp_file(|file| {
+            let ds = file
+                .new_dataset::<u8>()
+                .shape(64)
+                .chunk(64)
+                .add_filter(LZF_FILTER_ID, &cd_values)
+                .create("d")
+                .unwrap();
+            let mut stored: Vec<c_uint> = vec![0; 256];
+            let mut nelmts: size_t = stored.len();
+            let mut flags: c_uint = 0;
+            h5lock!({
+                let dcpl_id = H5Dget_create_plist(ds.id());
+                assert!(dcpl_id >= 0);
+                let ret = H5Pget_filter_by_id2(
+                    dcpl_id,
+                    LZF_FILTER_ID,
+                    addr_of_mut!(flags),
+                    addr_of_mut!(nelmts),
+                    stored.as_mut_ptr(),
+                    0,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                );
+                assert!(ret >= 0);
+                H5Pclose(dcpl_id);
+            });
+            assert_eq!(nelmts, cd_values.len());
+            stored.truncate(nelmts);
+            // the first three are filled in by the filter, nothing else may end up in the file
+            assert_eq!(stored[..3], [LZF_FILTER_VERSION, LZF_VERSION, 64]);
+            assert!(stored[3..].iter().all(|&v| v == 0));
+        });
+    }
 }

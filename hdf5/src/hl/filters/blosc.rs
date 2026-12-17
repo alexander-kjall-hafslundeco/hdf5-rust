@@ -64,6 +64,8 @@ pub fn register_blosc() -> Result<(), &'static str> {
 
 extern "C" fn set_local_blosc(dcpl_id: hid_t, type_id: hid_t, _space_id: hid_t) -> herr_t {
     const MAX_NDIMS: usize = 32;
+    // H5Pget_filter_by_id2 refuses to return more values than this
+    const MAX_CD_NELMTS: usize = 256;
     let mut flags: c_uint = 0;
     let mut nelmts: size_t = 8;
     let mut values: Vec<c_uint> = vec![0; 8];
@@ -81,6 +83,31 @@ extern "C" fn set_local_blosc(dcpl_id: hid_t, type_id: hid_t, _space_id: hid_t) 
     };
     if ret < 0 {
         return -1;
+    }
+    if nelmts > values.len() {
+        // H5Pget_filter_by_id2 reports the number of values the filter has, not the number
+        // it copied: fetch all of them, so that H5Pmodify_filter is never told to read more
+        // values than `values` holds.
+        if nelmts > MAX_CD_NELMTS {
+            h5err!("Too many cd_values for the Blosc filter", H5E_PLIST, H5E_CALLBACK);
+            return -1;
+        }
+        values.resize(nelmts, 0);
+        let ret = unsafe {
+            H5Pget_filter_by_id2(
+                dcpl_id,
+                BLOSC_FILTER_ID,
+                addr_of_mut!(flags),
+                addr_of_mut!(nelmts),
+                values.as_mut_ptr(),
+                0,
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
+        };
+        if ret < 0 || nelmts > values.len() {
+            return -1;
+        }
     }
     nelmts = nelmts.max(4);
     values[0] = BLOSC_FILTER_VERSION;
@@ -251,5 +278,53 @@ unsafe fn filter_blosc_decompress(
         libc::free(outbuf);
         h5err!("Blosc decompression error", H5E_PLIST, H5E_CALLBACK);
         0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use hdf5_sys::h5d::H5Dget_create_plist;
+    use hdf5_sys::h5p::H5Pclose;
+
+    use super::*;
+    use crate::test::with_tmp_file;
+
+    #[test]
+    fn test_blosc_set_local_many_cd_values() {
+        // more cd_values than the 8 that `set_local_blosc` reads at first
+        let cd_values: Vec<c_uint> = (100..164).collect();
+        with_tmp_file(|file| {
+            let ds = file
+                .new_dataset::<u8>()
+                .shape(64)
+                .chunk(64)
+                .add_filter(BLOSC_FILTER_ID, &cd_values)
+                .create("d")
+                .unwrap();
+            let mut stored: Vec<c_uint> = vec![0; 256];
+            let mut nelmts: size_t = stored.len();
+            let mut flags: c_uint = 0;
+            h5lock!({
+                let dcpl_id = H5Dget_create_plist(ds.id());
+                assert!(dcpl_id >= 0);
+                let ret = H5Pget_filter_by_id2(
+                    dcpl_id,
+                    BLOSC_FILTER_ID,
+                    addr_of_mut!(flags),
+                    addr_of_mut!(nelmts),
+                    stored.as_mut_ptr(),
+                    0,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                );
+                assert!(ret >= 0);
+                H5Pclose(dcpl_id);
+            });
+            assert_eq!(nelmts, cd_values.len());
+            stored.truncate(nelmts);
+            // the first four are filled in by the filter, the rest must be what was passed
+            assert_eq!(stored[..4], [BLOSC_FILTER_VERSION, BLOSC_VERSION_FORMAT, 1, 64]);
+            assert_eq!(stored[4..], cd_values[4..]);
+        });
     }
 }
