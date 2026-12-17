@@ -1086,8 +1086,7 @@ mod tests {
                 .with_data(&data)
                 .chunk((2, 5, 5, 1, 1))
                 .zfp_accuracy(0.125, vec![2, 5, 5, 1, 1], 4)
-                .create("zfp_precision_1d")
-                .unwrap_err();
+                .create("zfp_precision_1d");
 
             assert_err!(bad_result, "ZFP filter supports up to 4D data only");
         });
@@ -1218,5 +1217,29 @@ mod tests {
         });
 
         Ok(())
+    }
+
+    #[test]
+    #[cfg(feature = "zfp")]
+    fn test_zfp_chunk_mismatch() {
+        with_tmp_file(|file| {
+            let data = ndarray::Array2::<f32>::from_elem((16, 16), 1.5);
+            let create = |name: &str, chunk_dims: Vec<usize>, n_bytes: u8| {
+                file.new_dataset_builder()
+                    .with_data(&data)
+                    .chunk((16, 16))
+                    .zfp_reversible(chunk_dims, n_bytes)
+                    .create(name)
+            };
+
+            // the filter is told about more, or less, data than a chunk of 16 x 16 floats has
+            assert!(create("larger", vec![64, 64], 4).is_err());
+            assert!(create("larger_type", vec![16, 16], 8).is_err());
+            assert!(create("smaller", vec![16, 8], 4).is_err());
+
+            let ds = create("matching", vec![16, 16], 4).unwrap();
+            assert_eq!(ds.chunk_info(0).unwrap().filter_mask, 0);
+            assert_eq!(ds.read_raw::<f32>().unwrap(), data.into_raw_vec_and_offset().0);
+        });
     }
 }

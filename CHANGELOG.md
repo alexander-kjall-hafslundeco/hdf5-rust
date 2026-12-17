@@ -1,6 +1,7 @@
 # Changelog
 
 ## hdf5 unreleased
+- **Breaking:** Creating a floating-point dataset with a zfp filter whose `chunk_dims` and `n_bytes` arguments do not describe exactly the size of one chunk now returns an error (writing such a dataset used to crash or compress heap memory of the process into the file)
 ## hdf5-derive unreleased
 ## hdf5-types unreleased
 ## hdf5-sys unreleased

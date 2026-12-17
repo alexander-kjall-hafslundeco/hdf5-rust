@@ -89,9 +89,9 @@ extern "C" fn can_apply_zfp(_dcpl_id: hid_t, type_id: hid_t, _space_id: hid_t) -
 extern "C" fn set_local_zfp(dcpl_id: hid_t, type_id: hid_t, _space_id: hid_t) -> herr_t {
     const MAX_NDIMS: usize = 4;
     let mut flags: c_uint = 0;
-    let mut nelmts: size_t = 4;
-    // start with a small buffer; H5Pget_filter_by_id2 will return the stored cdata (mode/params)
-    let mut values: Vec<c_uint> = vec![0; 4];
+    let mut nelmts: size_t = H5Z_ZFP_CD_NELMTS_MAX;
+    // H5Pget_filter_by_id2 will return the stored cdata (version word and zfp header)
+    let mut values: Vec<c_uint> = vec![0; H5Z_ZFP_CD_NELMTS_MAX];
     let ret = unsafe {
         H5Pget_filter_by_id2(
             dcpl_id,
@@ -107,6 +107,8 @@ extern "C" fn set_local_zfp(dcpl_id: hid_t, type_id: hid_t, _space_id: hid_t) ->
     if ret < 0 {
         return -1;
     }
+    // The zfp header as it was given to the filter; `nelmts` is the number of values it has.
+    let header: Vec<c_uint> = values[..(nelmts as usize).min(H5Z_ZFP_CD_NELMTS_MAX)].to_vec();
     // Preserve original small cdata (mode/params) returned by H5Pget_filter_by_id2.
     let orig = values.clone();
     // ensure we have enough space for header + dims + parameters (we need at least indices up to 9)
@@ -128,6 +130,26 @@ extern "C" fn set_local_zfp(dcpl_id: hid_t, type_id: hid_t, _space_id: hid_t) ->
     let typesize: size_t = unsafe { H5Tget_size(type_id) };
     if typesize == 0 {
         return -1;
+    }
+
+    // The filter compresses a chunk as the array that the zfp header describes, and the header
+    // was built from what the caller said the chunk looks like. If the two differ in size no
+    // chunk can be compressed, so fail here rather than on every write. (For other datatypes
+    // `can_apply_zfp` has already turned the filter down.)
+    if unsafe { H5Tget_class(type_id) } == H5T_FLOAT {
+        let chunk_size = chunkdims[..ndims as usize]
+            .iter()
+            .try_fold(typesize as hsize_t, |size, &dim| size.checked_mul(dim));
+        let header_size = unsafe { parse_zfp_cdata(header.len(), header.as_ptr()) }
+            .map(|cfg| cfg.array_size().map(|size| size as hsize_t));
+        if header_size.is_some_and(|header_size| header_size != chunk_size) {
+            h5err!(
+                "ZFP chunk dimensions or element size do not match the dataset",
+                H5E_PLIST,
+                H5E_CALLBACK
+            );
+            return -1;
+        }
     }
 
     // fill header fields (ndims, typesize) and chunk dimensions
@@ -297,6 +319,14 @@ struct ZfpConfig {
     pub rate: f64,
     pub precision: u32,
     pub accuracy: f64,
+}
+
+impl ZfpConfig {
+    /// Size in bytes of the array that the header describes, if it has a valid size.
+    fn array_size(&self) -> Option<usize> {
+        let ndims = usize::try_from(self.ndims).ok().filter(|n| (1..=MAX_NDIMS).contains(n))?;
+        self.dims[..ndims].iter().try_fold(self.typesize, |size, &dim| size.checked_mul(dim))
+    }
 }
 
 /// Parses ZFP filter configuration data from the given input.
@@ -487,15 +517,22 @@ unsafe extern "C" fn filter_zfp(
     };
 
     if flags & H5Z_FLAG_REVERSE == 0 {
-        unsafe { filter_zfp_compress(&cfg, buf_size, buf) }
+        unsafe { filter_zfp_compress(&cfg, nbytes, buf_size, buf) }
     } else {
         unsafe { filter_zfp_decompress(&cfg, nbytes, buf_size, buf) }
     }
 }
 
 unsafe fn filter_zfp_compress(
-    cfg: &ZfpConfig, buf_size: *mut size_t, buf: *mut *mut c_void,
+    cfg: &ZfpConfig, nbytes: size_t, buf_size: *mut size_t, buf: *mut *mut c_void,
 ) -> size_t {
+    // zfp reads as many values from the buffer as the header has, whatever the size of the
+    // buffer: only compress a chunk that is exactly the array in the header.
+    if cfg.array_size() != Some(nbytes) {
+        h5err!("ZFP header does not match the size of the chunk", H5E_PLIST, H5E_CALLBACK);
+        return 0;
+    }
+
     let zfp_stream = zfp_stream_open(ptr::null_mut());
     if zfp_stream.is_null() {
         h5err!("Failed to open ZFP stream", H5E_PLIST, H5E_CALLBACK);
@@ -707,4 +744,58 @@ unsafe fn filter_zfp_decompress(
     *buf = outbuf;
     *buf_size = outbuf_size;
     outbuf_size
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Runs the filter on a copy of `input`, the way libhdf5 calls it.
+    fn run_filter(flags: c_uint, cd_values: &[u32], input: &[u8]) -> Option<Vec<u8>> {
+        h5lock!({
+            let mut buf_size = input.len();
+            let mut buf = libc::malloc(input.len().max(1));
+            assert!(!buf.is_null());
+            ptr::copy_nonoverlapping(input.as_ptr(), buf.cast::<u8>(), input.len());
+            let nbytes = filter_zfp(
+                flags,
+                cd_values.len(),
+                cd_values.as_ptr(),
+                input.len(),
+                addr_of_mut!(buf_size),
+                addr_of_mut!(buf),
+            );
+            let output = (nbytes != 0)
+                .then(|| slice::from_raw_parts(buf.cast::<u8>().cast_const(), nbytes).to_vec());
+            libc::free(buf);
+            output
+        })
+    }
+
+    #[test]
+    fn test_zfp_compress_chunk_size() {
+        // a chunk of 16 x 16 floats
+        let chunk: Vec<u8> = (0..256).flat_map(|i| (i as f32).to_ne_bytes()).collect();
+        let cd_values = |zt, dims: &[u64]| unsafe {
+            compute_hdr_cd_values(zt, dims.len(), dims, ZfpMode::Reversible).0
+        };
+        let float = zfp_type_zfp_type_float;
+        let double = zfp_type_zfp_type_double;
+
+        let stream = run_filter(0, &cd_values(float, &[16, 16]), &chunk).unwrap();
+        assert_eq!(
+            run_filter(H5Z_FLAG_REVERSE, &cd_values(float, &[16, 16]), &stream),
+            Some(chunk.clone())
+        );
+        // the same number of values in another shape stays inside the chunk
+        assert!(run_filter(0, &cd_values(float, &[256]), &chunk).is_some());
+        assert!(run_filter(0, &cd_values(double, &[4, 32]), &chunk).is_some());
+
+        // headers for more, or fewer, bytes than the chunk has
+        assert_eq!(run_filter(0, &cd_values(float, &[64, 64]), &chunk), None);
+        assert_eq!(run_filter(0, &cd_values(float, &[4096, 4096]), &chunk), None);
+        assert_eq!(run_filter(0, &cd_values(double, &[16, 16]), &chunk), None);
+        assert_eq!(run_filter(0, &cd_values(float, &[16, 15]), &chunk), None);
+        assert_eq!(run_filter(0, &cd_values(float, &[16, 16]), &chunk[..1020]), None);
+    }
 }
