@@ -1,5 +1,3 @@
-use std::slice;
-
 /// A scalar integer type used by `Dimension` trait for indexing.
 pub type Ix = usize;
 
@@ -58,30 +56,39 @@ macro_rules! impl_tuple {
         }
     );
 
-    (@impl <$tp:ty>, $head:ty, $($tail:ty,)*) => (
-        impl Dimension for $tp {
+    ($head:ident: $head_ty:ty, $($tail:ident: $tail_ty:ty,)*) => (
+        impl Dimension for ($head_ty, $($tail_ty,)*) {
             #[inline]
             fn ndim(&self) -> usize {
-                count_ty!($head, $($tail,)*)
+                count_ty!($head_ty, $($tail_ty,)*)
             }
 
             #[inline]
             fn dims(&self) -> Vec<Ix> {
-                unsafe {
-                    slice::from_raw_parts((self as *const Self).cast(), self.ndim())
-                }.iter().cloned().collect()
+                let &($head, $($tail,)*) = self;
+                vec![$head, $($tail,)*]
             }
         }
-    );
 
-    ($head:ty, $($tail:ty,)*) => (
-        impl_tuple! { @impl <($head, $($tail,)*)>, $head, $($tail,)* }
-        impl_tuple! { @impl <[Ix; count_ty!($head, $($tail,)*)]>, $head, $($tail,)* }
-        impl_tuple! { $($tail,)* }
+        impl Dimension for [Ix; count_ty!($head_ty, $($tail_ty,)*)] {
+            #[inline]
+            fn ndim(&self) -> usize {
+                count_ty!($head_ty, $($tail_ty,)*)
+            }
+
+            #[inline]
+            fn dims(&self) -> Vec<Ix> {
+                self.to_vec()
+            }
+        }
+
+        impl_tuple! { $($tail: $tail_ty,)* }
     );
 }
 
-impl_tuple! { Ix, Ix, Ix, Ix, Ix, Ix, Ix, Ix, Ix, Ix, Ix, Ix, }
+impl_tuple! {
+    d0: Ix, d1: Ix, d2: Ix, d3: Ix, d4: Ix, d5: Ix, d6: Ix, d7: Ix, d8: Ix, d9: Ix, d10: Ix, d11: Ix,
+}
 
 impl Dimension for Ix {
     fn ndim(&self) -> usize {
@@ -95,6 +102,33 @@ impl Dimension for Ix {
 
 #[cfg(test)]
 pub mod tests {
+    use super::{Dimension, Ix};
+
+    #[test]
+    fn test_tuple_and_array_dims() {
+        assert_eq!(().ndim(), 0);
+        assert_eq!(().dims(), Vec::<Ix>::new());
+        assert_eq!(().size(), 1);
+        assert_eq!((7,).ndim(), 1);
+        assert_eq!((7,).dims(), vec![7]);
+        assert_eq!((2, 1000).ndim(), 2);
+        assert_eq!((2, 1000).dims(), vec![2, 1000]);
+        assert_eq!((2, 3, 5).dims(), vec![2, 3, 5]);
+        assert_eq!((2, 3, 5).size(), 30);
+        let t = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12);
+        assert_eq!(t.ndim(), 12);
+        assert_eq!(t.dims(), (1..=12).collect::<Vec<Ix>>());
+        assert_eq!((&t).dims(), t.dims());
+
+        assert_eq!([7].ndim(), 1);
+        assert_eq!([7].dims(), vec![7]);
+        assert_eq!([2, 1000].dims(), vec![2, 1000]);
+        let a = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+        assert_eq!(a.ndim(), 12);
+        assert_eq!(a.dims(), a.to_vec());
+        assert_eq!(a.size(), 479_001_600);
+    }
+
     // compile-time test
     #[allow(dead_code)]
     pub fn slice_as_shape(shape: &[usize]) {
