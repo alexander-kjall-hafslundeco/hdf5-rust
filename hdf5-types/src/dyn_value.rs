@@ -1,7 +1,7 @@
 //! Dynamically-typed values.
 
 use std::fmt::{self, Debug, Display};
-use std::mem;
+use std::mem::{self, ManuallyDrop};
 use std::ptr;
 use std::slice;
 
@@ -10,14 +10,14 @@ use crate::string::{VarLenAscii, VarLenUnicode};
 
 fn read_raw<T: Copy>(buf: &[u8]) -> T {
     debug_assert_eq!(mem::size_of::<T>(), buf.len());
-    unsafe { *(buf.as_ptr().cast::<T>()) }
+    // The buffer is a byte slice (e.g. a field of a packed compound) with no alignment guarantee
+    unsafe { buf.as_ptr().cast::<T>().read_unaligned() }
 }
 
 fn write_raw<T: Copy>(out: &mut [u8], value: T) {
     debug_assert_eq!(mem::size_of::<T>(), out.len());
-    unsafe {
-        *(out.as_mut_ptr().cast()) = value;
-    }
+    // The buffer is a byte slice (e.g. a field of a packed compound) with no alignment guarantee
+    unsafe { out.as_mut_ptr().cast::<T>().write_unaligned(value) }
 }
 
 unsafe trait DynDrop {
@@ -424,9 +424,9 @@ unsafe impl DynClone for DynArray<'_> {
             unsafe {
                 let dst = crate::malloc(len * size).cast();
                 ptr::copy_nonoverlapping(ptr, dst, len * size);
-                // Alignment is always at least usize for pointers from `hdf5-c`
+                // `out` may be a field of a packed compound, so it has no alignment guarantee
                 let outptr = out.as_mut_ptr().cast::<hvl_t>();
-                ptr::write(ptr::addr_of_mut!((*outptr).ptr), dst.cast());
+                ptr::addr_of_mut!((*outptr).ptr).write_unaligned(dst.cast());
                 slice::from_raw_parts_mut(dst, len * size)
             }
         } else {
@@ -561,14 +561,16 @@ impl<'a> DynVarLenString<'a> {
         }
     }
 
-    fn as_ascii(&self) -> &VarLenAscii {
-        // Alignment is always at least usize for pointers from `hdf5-c`
-        unsafe { &*(self.buf.as_ptr().cast::<VarLenAscii>()) }
+    // The buffer may be a field of a packed compound, so it has no alignment guarantee and can
+    // not be reborrowed as a `&VarLenAscii` / `&VarLenUnicode`. Instead, make a bitwise copy
+    // which borrows the string and must therefore never be dropped.
+
+    fn as_ascii(&self) -> ManuallyDrop<VarLenAscii> {
+        unsafe { self.buf.as_ptr().cast::<ManuallyDrop<VarLenAscii>>().read_unaligned() }
     }
 
-    fn as_unicode(&self) -> &VarLenUnicode {
-        // Alignment is always at least usize for pointers from `hdf5-c`
-        unsafe { &*(self.buf.as_ptr().cast::<VarLenUnicode>()) }
+    fn as_unicode(&self) -> ManuallyDrop<VarLenUnicode> {
+        unsafe { self.buf.as_ptr().cast::<ManuallyDrop<VarLenUnicode>>().read_unaligned() }
     }
 }
 
@@ -591,9 +593,9 @@ unsafe impl DynClone for DynVarLenString<'_> {
                 let dst = crate::malloc(raw_len + 1).cast();
                 ptr::copy_nonoverlapping(self.get_ptr(), dst, raw_len);
                 dst.add(raw_len).write(0);
-                // Alignment is always at least usize for pointers from `hdf5-c`
+                // `out` may be a field of a packed compound, so it has no alignment guarantee
                 let outptr = out.as_mut_ptr().cast::<*const u8>();
-                ptr::write(outptr, dst.cast());
+                outptr.write_unaligned(dst.cast());
             }
         }
     }
@@ -602,8 +604,8 @@ unsafe impl DynClone for DynVarLenString<'_> {
 impl PartialEq for DynVarLenString<'_> {
     fn eq(&self, other: &Self) -> bool {
         match (self.unicode, other.unicode) {
-            (true, true) => self.as_unicode() == other.as_unicode(),
-            (false, false) => self.as_ascii() == other.as_ascii(),
+            (true, true) => *self.as_unicode() == *other.as_unicode(),
+            (false, false) => *self.as_ascii() == *other.as_ascii(),
             _ => false,
         }
     }
@@ -614,9 +616,9 @@ impl Eq for DynVarLenString<'_> {}
 impl Debug for DynVarLenString<'_> {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         if self.unicode {
-            Debug::fmt(&self.as_unicode(), f)
+            Debug::fmt(&*self.as_unicode(), f)
         } else {
-            Debug::fmt(&self.as_ascii(), f)
+            Debug::fmt(&*self.as_ascii(), f)
         }
     }
 }
@@ -1073,6 +1075,82 @@ mod tests {
 
         assert_ne!(val1, val2);
         assert_ne!(val2, val1);
+    }
+
+    #[repr(C, packed)]
+    struct Packed {
+        tag: u8,
+        int: i32,
+        float: f64,
+        color: Color,
+        va: VarLenAscii,
+        vu: VarLenUnicode,
+        points: VarLenArray<u16>,
+    }
+
+    unsafe impl crate::h5type::H5Type for Packed {
+        fn type_descriptor() -> TypeDescriptor {
+            let points = TD::VarLenArray(Box::new(TD::Unsigned(IntSize::U2)));
+            TD::Compound(CompoundType {
+                fields: vec![
+                    CompoundField::typed::<u8>("tag", offset_of!(Packed, tag), 0),
+                    CompoundField::typed::<i32>("int", offset_of!(Packed, int), 1),
+                    CompoundField::typed::<f64>("float", offset_of!(Packed, float), 2),
+                    CompoundField::new("color", td_color(), offset_of!(Packed, color), 3),
+                    CompoundField::new("va", TD::VarLenAscii, offset_of!(Packed, va), 4),
+                    CompoundField::new("vu", TD::VarLenUnicode, offset_of!(Packed, vu), 5),
+                    CompoundField::new("points", points, offset_of!(Packed, points), 6),
+                ],
+                size: size_of::<Packed>(),
+            })
+        }
+    }
+
+    #[test]
+    fn test_dyn_value_unaligned() {
+        // all fields but the first one are at odd offsets, so with any buffer that is aligned
+        // to at least 2 bytes (or with the buffer shifted by one byte), fields are misaligned
+        let packed = Packed {
+            tag: 7,
+            int: 123_456,
+            float: -1.5,
+            color: Color::Blue,
+            va: VarLenAscii::from_ascii(b"wat").unwrap(),
+            vu: VarLenUnicode::from_str("⨁∀").unwrap(),
+            points: VarLenArray::from_slice(&[1, 2, 3]),
+        };
+        let expected = "{tag: 7, int: 123456, float: -1.5, color: Blue, \
+                        va: \"wat\", vu: \"⨁∀\", points: [1, 2, 3]}";
+        let val = OwnedDynValue::new(packed);
+        assert_eq!(format!("{val:?}"), expected);
+        let val2 = val.clone();
+        assert_eq!(format!("{val2:?}"), expected);
+        assert_eq!(val, val2);
+        drop(val);
+
+        // same value, but shifted by one byte
+        let buf = unsafe { val2.get_buf() };
+        for shift in 0..2 {
+            let mut shifted = vec![0u8; buf.len() + 2];
+            shifted[shift..shift + buf.len()].copy_from_slice(buf);
+            let tp = Packed::type_descriptor();
+            let dynval = DynValue::new(&tp, &shifted[shift..shift + buf.len()]);
+            assert_eq!(format!("{dynval:?}"), expected);
+            assert_eq!(dynval, val2.get());
+        }
+        let Packed { tag, int, float, color, va, vu, points } = val2.cast().ok().unwrap();
+        assert_eq!((tag, int, float, color), (7, 123_456, -1.5, Color::Blue));
+        assert_eq!((va.as_str(), vu.as_str(), &*points), ("wat", "⨁∀", [1, 2, 3].as_ref()));
+
+        let buf = [0u8, 0x78, 0x56, 0x34, 0x12, 0];
+        for shift in 0..2 {
+            let buf = &buf[shift..shift + 4];
+            let expected = u32::from_ne_bytes(buf.try_into().unwrap());
+            assert_eq!(
+                format!("{}", DynValue::new(&TD::Integer(IntSize::U4), buf)),
+                expected.to_string()
+            );
+        }
     }
 
     #[test]
