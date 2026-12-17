@@ -103,4 +103,87 @@ mod tests {
             assert!(*H5P_CLS_ROOT > 0);
         }
     }
+
+    // The index and size arguments of the async calls are `hsize_t` in the C headers, which
+    // is wider than `unsigned long` on 32-bit and Windows targets
+    #[cfg(feature = "1.14.0")]
+    #[test]
+    #[allow(clippy::type_complexity)]
+    fn async_index_arguments_are_hsize_t() {
+        use std::ffi::{c_char, c_uint, c_void};
+
+        use super::h5::{H5_index_t, H5_iter_order_t, herr_t, hsize_t};
+        use super::h5a::H5Aopen_by_idx_async;
+        use super::h5d::H5Dset_extent_async;
+        use super::h5g::{H5G_info_t, H5Gget_info_by_idx_async};
+        use super::h5i::hid_t;
+        use super::h5l::{H5L_iterate2_t, H5Ldelete_by_idx_async, H5Literate_async};
+        use super::h5o::H5Oopen_by_idx_async;
+
+        type Str = *const c_char;
+        let _: unsafe extern "C" fn(
+            Str,
+            Str,
+            c_uint,
+            hid_t,
+            Str,
+            H5_index_t,
+            H5_iter_order_t,
+            hsize_t,
+            hid_t,
+            hid_t,
+            hid_t,
+        ) -> hid_t = H5Aopen_by_idx_async;
+        let _: unsafe extern "C" fn(Str, Str, c_uint, hid_t, *const hsize_t, hid_t) -> herr_t =
+            H5Dset_extent_async;
+        let _: unsafe extern "C" fn(
+            Str,
+            Str,
+            c_uint,
+            hid_t,
+            Str,
+            H5_index_t,
+            H5_iter_order_t,
+            hsize_t,
+            *mut H5G_info_t,
+            hid_t,
+            hid_t,
+        ) -> herr_t = H5Gget_info_by_idx_async;
+        let _: unsafe extern "C" fn(
+            Str,
+            Str,
+            c_uint,
+            hid_t,
+            Str,
+            H5_index_t,
+            H5_iter_order_t,
+            hsize_t,
+            hid_t,
+            hid_t,
+        ) -> herr_t = H5Ldelete_by_idx_async;
+        let _: unsafe extern "C" fn(
+            Str,
+            Str,
+            c_uint,
+            hid_t,
+            H5_index_t,
+            H5_iter_order_t,
+            *mut hsize_t,
+            H5L_iterate2_t,
+            *mut c_void,
+            hid_t,
+        ) -> herr_t = H5Literate_async;
+        let _: unsafe extern "C" fn(
+            Str,
+            Str,
+            c_uint,
+            hid_t,
+            Str,
+            H5_index_t,
+            H5_iter_order_t,
+            hsize_t,
+            hid_t,
+            hid_t,
+        ) -> hid_t = H5Oopen_by_idx_async;
+    }
 }

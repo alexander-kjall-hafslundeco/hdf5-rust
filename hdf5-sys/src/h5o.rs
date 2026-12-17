@@ -503,7 +503,7 @@ unsafe extern "C" {
     ) -> hid_t;
     pub unsafe fn H5Oopen_by_idx_async(
         app_file: *const c_char, app_func: *const c_char, app_line: c_uint, loc_id: hid_t,
-        group_name: *const c_char, idx_type: H5_index_t, order: H5_iter_order_t, n: c_ulong,
+        group_name: *const c_char, idx_type: H5_index_t, order: H5_iter_order_t, n: hsize_t,
         lapl_id: hid_t, es_id: hid_t,
     ) -> hid_t;
     pub unsafe fn H5Orefresh_async(

@@ -4,6 +4,7 @@
 ## hdf5-derive unreleased
 ## hdf5-types unreleased
 ## hdf5-sys unreleased
+- **Breaking:** The index and size arguments of `H5Aopen_by_idx_async`, `H5Gget_info_by_idx_async`, `H5Ldelete_by_idx_async`, `H5Oopen_by_idx_async`, `H5Literate_async` and `H5Dset_extent_async` are now `hsize_t` (were `c_ulong`), and the `size` argument of `H5Dset_extent_async` is `*const hsize_t` (was `*mut c_ulong`). Callers on targets where `c_ulong` is not 64 bits wide (32-bit targets, Windows) must pass `hsize_t` values and pointers
 ## hdf5-src unreleased
 
 ## hdf5 0.15.4

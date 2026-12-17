@@ -158,7 +158,7 @@ unsafe extern "C" {
     ) -> herr_t;
     pub unsafe fn H5Gget_info_by_idx_async(
         app_file: *const c_char, app_func: *const c_char, app_line: c_uint, loc_id: hid_t,
-        group_name: *const c_char, idx_type: H5_index_t, order: H5_iter_order_t, n: c_ulong,
+        group_name: *const c_char, idx_type: H5_index_t, order: H5_iter_order_t, n: hsize_t,
         ginfo: *mut H5G_info_t, lapl_id: hid_t, es_id: hid_t,
     ) -> herr_t;
     pub unsafe fn H5Gget_info_by_name_async(

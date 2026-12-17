@@ -391,7 +391,7 @@ unsafe extern "C" {
     ) -> herr_t;
     pub unsafe fn H5Ldelete_by_idx_async(
         app_file: *const c_char, app_func: *const c_char, app_line: c_uint, loc_id: hid_t,
-        group_name: *const c_char, idx_type: H5_index_t, order: H5_iter_order_t, n: c_ulong,
+        group_name: *const c_char, idx_type: H5_index_t, order: H5_iter_order_t, n: hsize_t,
         lapl_id: hid_t, es_id: hid_t,
     ) -> herr_t;
     pub unsafe fn H5Lexists_async(
@@ -400,7 +400,7 @@ unsafe extern "C" {
     ) -> herr_t;
     pub unsafe fn H5Literate_async(
         app_file: *const c_char, app_func: *const c_char, app_line: c_uint, group_id: hid_t,
-        idx_type: H5_index_t, order: H5_iter_order_t, idx_p: *mut c_ulong, op: H5L_iterate2_t,
+        idx_type: H5_index_t, order: H5_iter_order_t, idx_p: *mut hsize_t, op: H5L_iterate2_t,
         op_data: *mut c_void, es_id: hid_t,
     ) -> herr_t;
 

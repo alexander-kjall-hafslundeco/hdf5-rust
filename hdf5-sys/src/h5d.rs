@@ -321,7 +321,7 @@ unsafe extern "C" {
     ) -> herr_t;
     pub unsafe fn H5Dset_extent_async(
         app_file: *const c_char, app_func: *const c_char, app_line: c_uint, dset_id: hid_t,
-        size: *mut c_ulong, es_id: hid_t,
+        size: *const hsize_t, es_id: hid_t,
     ) -> herr_t;
     pub unsafe fn H5Dwrite_async(
         app_file: *const c_char, app_func: *const c_char, app_line: c_uint, dset_id: hid_t,
