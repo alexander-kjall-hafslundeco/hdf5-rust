@@ -1086,8 +1086,7 @@ mod tests {
                 .with_data(&data)
                 .chunk((2, 5, 5, 1, 1))
                 .zfp_accuracy(0.125, vec![2, 5, 5, 1, 1], 4)
-                .create("zfp_precision_1d")
-                .unwrap_err();
+                .create("zfp_precision_1d");
 
             assert_err!(bad_result, "ZFP filter supports up to 4D data only");
         });
@@ -1218,5 +1217,32 @@ mod tests {
         });
 
         Ok(())
+    }
+
+    #[test]
+    #[cfg(feature = "zfp")]
+    fn test_zfp_long_header() {
+        // 16 bits per value in 4-D blocks is 4096 bits per block, which needs the long header
+        with_tmp_file(|file| {
+            let data = ndarray::Array1::<f32>::linspace(0.0, 1.0, 4096);
+            let data = data.to_shape((8, 8, 8, 8)).unwrap();
+            file.new_dataset_builder()
+                .with_data(&data)
+                .chunk((8, 8, 8, 8))
+                .zfp_rate(16.0, vec![8, 8, 8, 8], 4)
+                .create("zfp_rate_4d")
+                .unwrap();
+
+            let ds = file.dataset("zfp_rate_4d").unwrap();
+            let chunk = ds.chunk_info(0).unwrap();
+            assert_eq!(chunk.filter_mask, 0, "the zfp filter was skipped");
+            assert_eq!(chunk.size, 4096 * 2);
+
+            let read_data: Vec<f32> = ds.read_raw().unwrap();
+            assert_eq!(read_data.len(), data.len());
+            for (original, compressed) in data.iter().zip(read_data.iter()) {
+                assert!((original - compressed).abs() < 1e-3, "{original} vs {compressed}");
+            }
+        });
     }
 }

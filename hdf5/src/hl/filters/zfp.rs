@@ -89,9 +89,9 @@ extern "C" fn can_apply_zfp(_dcpl_id: hid_t, type_id: hid_t, _space_id: hid_t) -
 extern "C" fn set_local_zfp(dcpl_id: hid_t, type_id: hid_t, _space_id: hid_t) -> herr_t {
     const MAX_NDIMS: usize = 4;
     let mut flags: c_uint = 0;
-    let mut nelmts: size_t = 4;
-    // start with a small buffer; H5Pget_filter_by_id2 will return the stored cdata (mode/params)
-    let mut values: Vec<c_uint> = vec![0; 4];
+    let mut nelmts: size_t = H5Z_ZFP_CD_NELMTS_MAX;
+    // H5Pget_filter_by_id2 will return the stored cdata (version word and zfp header)
+    let mut values: Vec<c_uint> = vec![0; H5Z_ZFP_CD_NELMTS_MAX];
     let ret = unsafe {
         H5Pget_filter_by_id2(
             dcpl_id,
@@ -107,7 +107,9 @@ extern "C" fn set_local_zfp(dcpl_id: hid_t, type_id: hid_t, _space_id: hid_t) ->
     if ret < 0 {
         return -1;
     }
-    // Preserve original small cdata (mode/params) returned by H5Pget_filter_by_id2.
+    // On return `nelmts` is the number of values the filter has, which can be more than fit.
+    values.truncate((nelmts as usize).min(H5Z_ZFP_CD_NELMTS_MAX));
+    // Preserve original cdata (version word and zfp header) returned by H5Pget_filter_by_id2.
     let orig = values.clone();
     // ensure we have enough space for header + dims + parameters (we need at least indices up to 9)
     nelmts = nelmts.max(10);
@@ -143,14 +145,22 @@ extern "C" fn set_local_zfp(dcpl_id: hid_t, type_id: hid_t, _space_id: hid_t) ->
         values[8] = orig.get(1).copied().unwrap_or(0);
         values[9] = orig.get(2).copied().unwrap_or(0);
     }
-    // temp overrid and changed line 133 to orig instead of values
-    let nelmts = 4;
+    // Store the version word and the whole zfp header. The header is three words long in its
+    // short form and five in its long form, so a fixed count of four would cut the long form.
+    let nelmts = match unsafe { parse_zfp_cdata(orig.len(), orig.as_ptr()) } {
+        Some(cfg) => 1 + cfg.header_bits.div_ceil(c_uint::BITS as usize),
+        None => orig.len(),
+    };
 
     let r = unsafe { H5Pmodify_filter(dcpl_id, ZFP_FILTER_ID, flags, nelmts, orig.as_ptr()) };
     if r < 0 { -1 } else { 1 }
 }
 
 const H5Z_ZFP_CD_NELMTS_MAX: usize = 8; // whatever the header says; set correctly.
+
+/// Number of `u32` words in the buffer a zfp header is parsed from: the longest header rounded
+/// up to whole 64-bit stream words (zfp reads the stream a word at a time), plus one spare word.
+const ZFP_HEADER_PAD_NELMTS: usize = 2 * ((ZFP_HEADER_MAX_BITS as usize).div_ceil(64) + 1);
 
 /// Computes the header and configuration data values for the ZFP filter.
 ///
@@ -297,6 +307,8 @@ struct ZfpConfig {
     pub rate: f64,
     pub precision: u32,
     pub accuracy: f64,
+    /// Length of the zfp header in `cd_values[1..]`, in bits.
+    pub header_bits: usize,
 }
 
 /// Parses ZFP filter configuration data from the given input.
@@ -336,8 +348,11 @@ pub unsafe fn parse_zfp_cdata(cd_nelmts: usize, cd_values: *const c_uint) -> Opt
         return None;
     }
 
-    // Make a mutable copy so we can endian-swap in place if needed.
-    let mut header_copy: Vec<u32> = header_words.to_vec();
+    // Make a mutable copy so we can endian-swap in place if needed. zfp does not check the
+    // bounds of the bit stream and reads it in 64-bit words, so the copy is zero-padded to the
+    // size of the longest header: a short `cd_values` must not be read past its end.
+    let mut header_copy: Vec<u32> = vec![0; header_words.len().max(ZFP_HEADER_PAD_NELMTS)];
+    header_copy[..header_words.len()].copy_from_slice(header_words);
     let header_bytes = header_copy.len() * std::mem::size_of::<u32>();
 
     // Open bitstream on the header buffer (like get_zfp_info_from_cd_values)
@@ -381,7 +396,9 @@ pub unsafe fn parse_zfp_cdata(cd_nelmts: usize, cd_values: *const c_uint) -> Opt
 
     //Rewind and read the full header.
     zfp_stream_rewind(zstr);
-    if zfp_read_header(zstr, zfld, ZFP_HEADER_FULL) == 0 {
+    let header_bits = zfp_read_header(zstr, zfld, ZFP_HEADER_FULL);
+    // Reject a header that is invalid, or that was (partly) read from the padding.
+    if header_bits == 0 || header_bits > header_words.len() * u32::BITS as usize {
         zfp_field_free(zfld);
         zfp_stream_close(zstr);
         stream_close(bstr);
@@ -451,7 +468,7 @@ pub unsafe fn parse_zfp_cdata(cd_nelmts: usize, cd_values: *const c_uint) -> Opt
     zfp_stream_close(zstr);
     stream_close(bstr);
 
-    Some(ZfpConfig { ndims, typesize, dims, mode, rate, precision, accuracy })
+    Some(ZfpConfig { ndims, typesize, dims, mode, rate, precision, accuracy, header_bits })
 }
 
 /// Applies the ZFP filter for compression or decompression.
@@ -707,4 +724,37 @@ unsafe fn filter_zfp_decompress(
     *buf = outbuf;
     *buf_size = outbuf_size;
     outbuf_size
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_zfp_header_bounds() {
+        // short header: version word + 3 words; long header (more than 2048 bits per block):
+        // version word + 5 words
+        let (short, _) = unsafe {
+            compute_hdr_cd_values(zfp_type_zfp_type_float, 1, &[1024], ZfpMode::FixedRate(8.0))
+        };
+        let (long, _) = unsafe {
+            compute_hdr_cd_values(
+                zfp_type_zfp_type_float,
+                4,
+                &[8, 8, 8, 8],
+                ZfpMode::FixedRate(16.0),
+            )
+        };
+        for (cd_values, needed) in [(short, 4), (long, 6)] {
+            for n in 0..=cd_values.len() {
+                // an allocation of exactly `n` values, like the one libhdf5 hands to the filter
+                let exact: Box<[u32]> = cd_values[..n].into();
+                let cfg = unsafe { parse_zfp_cdata(exact.len(), exact.as_ptr()) };
+                assert_eq!(cfg.is_some(), n >= needed, "{n} of {needed} cd_values");
+            }
+        }
+        // only the magic is present; everything else would come from behind the buffer
+        let magic: Box<[u32]> = Box::new([0, u32::from_le_bytes(*b"zfp\x05")]);
+        assert!(unsafe { parse_zfp_cdata(magic.len(), magic.as_ptr()) }.is_none());
+    }
 }
