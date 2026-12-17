@@ -155,6 +155,7 @@ impl Default for H5Z_class2_t {
 }
 
 #[cfg(feature = "2.3.0")]
+#[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct H5Z_class3_t {
     pub version: c_int,
@@ -193,4 +194,62 @@ pub struct H5Z_class1_t {
     can_apply: H5Z_can_apply_func_t,
     set_local: H5Z_set_local_func_t,
     filter: H5Z_func_t,
+}
+
+#[cfg(all(test, feature = "2.3.0"))]
+mod tests {
+    use std::mem::{align_of, offset_of, size_of};
+
+    use super::*;
+
+    // Mirrors the field order of `H5Z_class3_t` in H5Zdevelop.h
+    #[test]
+    fn h5z_class3_layout_matches_c() {
+        let int = size_of::<c_int>();
+        let ptr = size_of::<*const c_char>();
+        assert_eq!(offset_of!(H5Z_class3_t, version), 0);
+        assert_eq!(offset_of!(H5Z_class3_t, id), int);
+        assert_eq!(offset_of!(H5Z_class3_t, encoder_present), 2 * int);
+        assert_eq!(offset_of!(H5Z_class3_t, decoder_present), 3 * int);
+        let name = (4 * int).next_multiple_of(align_of::<*const c_char>());
+        assert_eq!(offset_of!(H5Z_class3_t, name), name);
+        assert_eq!(offset_of!(H5Z_class3_t, can_apply), name + ptr);
+        assert_eq!(offset_of!(H5Z_class3_t, set_local), name + 2 * ptr);
+        assert_eq!(offset_of!(H5Z_class3_t, filter), name + 3 * ptr);
+        let flags = (name + 4 * ptr).next_multiple_of(align_of::<u64>());
+        assert_eq!(offset_of!(H5Z_class3_t, feature_flags), flags);
+        // The leading fields are shared with `H5Z_class2_t`
+        assert_eq!(offset_of!(H5Z_class3_t, name), offset_of!(H5Z_class2_t, name));
+        assert_eq!(offset_of!(H5Z_class3_t, filter), offset_of!(H5Z_class2_t, filter));
+    }
+
+    // libhdf5 reads the struct through a `const void *`, starting with the version
+    #[test]
+    fn h5z_class3_registers() {
+        unsafe extern "C" fn filter(
+            _flags: c_uint, _cd_nelmts: size_t, _cd_values: *const c_uint, nbytes: size_t,
+            _buf_size: *mut size_t, _buf: *mut *mut c_void,
+        ) -> size_t {
+            nbytes
+        }
+        let _lock = crate::LOCK.lock();
+        let id: H5Z_filter_t = 32_123;
+        let cls = H5Z_class3_t {
+            version: H5Z_CLASS_T_VERS_3 as _,
+            id,
+            encoder_present: 1,
+            decoder_present: 1,
+            name: c"hdf5-sys test filter".as_ptr(),
+            can_apply: None,
+            set_local: None,
+            filter: Some(filter),
+            feature_flags: 0,
+        };
+        unsafe {
+            crate::h5::H5open();
+            assert!(H5Zregister((&raw const cls).cast()) >= 0);
+            assert!(H5Zfilter_avail(id) > 0);
+            assert!(H5Zunregister(id) >= 0);
+        }
+    }
 }
